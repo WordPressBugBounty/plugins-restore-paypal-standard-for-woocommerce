@@ -57,7 +57,6 @@
     // dedicated subscription endpoint instead of the one-off intent endpoint.
     const isSubscription = settings.isSubscription === true;
     const createSubscriptionNonce = settings.createSubscriptionNonce || '';
-    const finalizeNonce = settings.finalizeNonce || '';
     const iconUrl = settings.iconUrl || '';
     const showTitle = settings.showTitle !== false;
     const showDescription = settings.showDescription !== false;
@@ -134,13 +133,13 @@
      * after a successful charge, the Stripe webhook reconciles the order, so
      * callers may still let the checkout complete.
      */
-    function finalizeOrderBlock(orderId, orderKey, intentId) {
+    function finalizeOrderBlock(orderId, orderKey, intentId, nonce) {
         return fetch(ajaxUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({
                 action: 'rpsfw_stripe_finalize_order',
-                nonce: finalizeNonce,
+                nonce: nonce || '',
                 order_id: orderId || '',
                 order_key: orderKey || '',
                 payment_intent_id: intentId || '',
@@ -188,7 +187,9 @@
 
     const Content = (props) => {
         const { eventRegistration, emitResponse, billing } = props;
-        const { onPaymentSetup, onCheckoutSuccess, onCheckoutFail } = eventRegistration;
+        const { onPaymentSetup } = eventRegistration;
+        // Older WooCommerce versions have this event under its first name.
+        const onCheckoutSuccess = eventRegistration.onCheckoutSuccess || eventRegistration.onCheckoutAfterProcessingWithSuccess;
         const [isReady, setIsReady] = useState(false);
         const [error, setError] = useState('');
         // Debug panel totals. Initialized from the page-load snapshot, then
@@ -558,10 +559,17 @@
                 // what prevents a charge before checkout validation (e.g. an
                 // "email already registered" failure).
                 //
-                // Deferral requires the onCheckoutSuccess event (WC Blocks). On
-                // very old versions without it we fall back to confirming here.
-                const canDefer = (typeof onCheckoutSuccess === 'function');
-                if (intentModeRef.current !== 'setup' && canDefer) {
+                // Deferral requires the onCheckoutSuccess event (WC Blocks).
+                // Without it we can't take a payment: the server refuses one
+                // that was charged before its order existed.
+                if (intentModeRef.current !== 'setup') {
+                    if (typeof onCheckoutSuccess !== 'function') {
+                        return {
+                            type: emitResponse.responseTypes.ERROR,
+                            message: 'Card payments need a newer version of WooCommerce.',
+                        };
+                    }
+
                     // Validate the Payment Element fields up front — here in the
                     // payment phase, where WooCommerce Blocks reliably shows the
                     // message — so an incomplete card shows Stripe's own
@@ -614,14 +622,12 @@
                     };
                 }
 
-                // SETUP mode (free trial / card-save) — and the payment-mode
-                // fallback on old WC — confirm here. Setup mode charges nothing
-                // now, so confirming before order creation is harmless.
+                // SETUP mode (free trial / card-save): confirm here. It charges
+                // nothing now, so confirming before order creation is harmless.
                 try {
-                    const isSetup = (intentModeRef.current === 'setup');
                     const billingDetails = buildBillingDetails(billing);
 
-                    let result = await stripe[ isSetup ? 'confirmSetup' : 'confirmPayment' ]({
+                    let result = await stripe.confirmSetup({
                         elements: elements,
                         confirmParams: {
                             payment_method_data: {
@@ -634,9 +640,9 @@
                     if (result.error) {
                         // Recover from a duplicate confirmation whose intent was
                         // already confirmed (see recoverIntentFromError).
-                        const recovered = recoverIntentFromError(result.error, isSetup ? 'setup' : 'payment');
+                        const recovered = recoverIntentFromError(result.error, 'setup');
                         if (recovered) {
-                            result = isSetup ? { setupIntent: recovered } : { paymentIntent: recovered };
+                            result = { setupIntent: recovered };
                         } else {
                             return {
                                 type: emitResponse.responseTypes.ERROR,
@@ -645,29 +651,12 @@
                         }
                     }
 
-                    if (isSetup) {
-                        if (result.setupIntent && result.setupIntent.status === 'succeeded') {
-                            return {
-                                type: emitResponse.responseTypes.SUCCESS,
-                                meta: {
-                                    paymentMethodData: {
-                                        rpsfw_stripe_setup_intent_id: result.setupIntent.id,
-                                    },
-                                },
-                            };
-                        }
-                        return {
-                            type: emitResponse.responseTypes.ERROR,
-                            message: 'Payment could not be completed. Please try again.',
-                        };
-                    }
-
-                    if (result.paymentIntent && (result.paymentIntent.status === 'succeeded' || result.paymentIntent.status === 'requires_capture' || result.paymentIntent.status === 'processing')) {
+                    if (result.setupIntent && result.setupIntent.status === 'succeeded') {
                         return {
                             type: emitResponse.responseTypes.SUCCESS,
                             meta: {
                                 paymentMethodData: {
-                                    rpsfw_stripe_payment_intent_id: result.paymentIntent.id,
+                                    rpsfw_stripe_setup_intent_id: result.setupIntent.id,
                                 },
                             },
                         };
@@ -757,7 +746,7 @@
                 // Mark the order paid server-side. If this fails after a
                 // successful charge, the Stripe webhook reconciles the order, so
                 // we still let the checkout complete and redirect.
-                await finalizeOrderBlock(details.rpsfw_stripe_order_id, details.rpsfw_stripe_order_key, pi.id);
+                await finalizeOrderBlock(details.rpsfw_stripe_order_id, details.rpsfw_stripe_order_key, pi.id, details.rpsfw_stripe_finalize_nonce);
                 return true;
             });
 

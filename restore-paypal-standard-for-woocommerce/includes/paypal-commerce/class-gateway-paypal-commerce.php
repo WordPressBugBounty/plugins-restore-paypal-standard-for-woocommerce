@@ -1006,14 +1006,6 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
                 ),
                 'class'       => 'wc-enhanced-select',
             ),
-            'validate_order_amount' => array(
-                'title'       => __( 'Order Amount Validation', 'restore-paypal-standard-for-woocommerce' ),
-                'type'        => 'checkbox',
-                'label'       => __( 'Validate order amount before capture', 'restore-paypal-standard-for-woocommerce' ),
-                'description' => __( 'Compares the PayPal order amount with the WooCommerce order total before capturing payment. This helps prevent amount manipulation attacks. If validation fails, the payment will be rejected. If the order details cannot be retrieved from PayPal (for example, a temporary API issue), the payment is allowed to proceed so legitimate orders are not blocked.', 'restore-paypal-standard-for-woocommerce' ),
-                'default'     => 'yes',
-                'desc_tip'    => false,
-            ),
 
             /*
              * 3D Secure (3DS) settings are intentionally hidden from the UI.
@@ -2320,25 +2312,8 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
             }
         }
         
-        // 5. Transient (guest)
-        if ( empty( $paypal_order_id ) ) {
-            $guest_id = isset( $_COOKIE['woocommerce_cart_hash'] ) ? sanitize_text_field( wp_unslash( $_COOKIE['woocommerce_cart_hash'] ) ) : '';
-            // Validate cart hash format (WooCommerce uses md5 hashes)
-            if ( $guest_id && ! preg_match( '/^[a-f0-9]{32}$/', $guest_id ) ) {
-                self::log( 'Invalid cart hash format, ignoring: ' . $guest_id, 'warning' );
-                $guest_id = '';
-            }
-            self::log( 'Guest cart hash: ' . ( $guest_id ? $guest_id : 'NOT SET' ) );
-            if ( $guest_id ) {
-                $transient_key = 'paypal_commerce_order_guest_' . $guest_id;
-                $transient_val = get_transient( $transient_key );
-                self::log( 'Transient ' . $transient_key . ': ' . ( $transient_val ? $transient_val : 'NOT SET' ) );
-                if ( ! empty( $transient_val ) ) {
-                    $paypal_order_id = sanitize_text_field( $transient_val );
-                    $source = 'transient_guest';
-                }
-            }
-        }
+        // Nothing is kept for guests outside their session: two guests with the
+        // same cart can't be told apart, and one would pay for the other.
 
         self::log( 'Final PayPal Order ID: ' . ( $paypal_order_id ? $paypal_order_id : 'EMPTY' ) );
         self::log( 'Source: ' . $source );
@@ -2362,29 +2337,12 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
 
         self::log( 'Capturing order with seller_id: ' . $onboarding[ $env ]['seller_id'] );
         
-        // Validate PayPal order amount before capture/authorize (if enabled)
-        if ( 'yes' === $this->get_option( 'validate_order_amount', 'yes' ) ) {
-            $expected_amount = $order->get_total();
-            $expected_currency = $order->get_currency();
-            
-            $validation_result = $this->api->validate_order_amount(
-                $env,
-                $onboarding[ $env ],
-                $paypal_order_id,
-                $expected_amount,
-                $expected_currency
-            );
-            
-            if ( ! $validation_result['valid'] ) {
-                self::log( 'SECURITY: Order amount validation failed - ' . $validation_result['message'], 'error' );
-                $order->update_status( 'failed', $validation_result['message'] );
-                wc_add_notice( $validation_result['message'], 'error' );
-                return array( 'result' => 'failure' );
-            }
-            
-            if ( ! empty( $validation_result['skipped'] ) ) {
-                self::log( 'Order amount validation was skipped: ' . $validation_result['message'] );
-            }
+        // Before taking the payment: it is for this order, and for its total.
+        $checked = $this->claim_paypal_order( $env, $onboarding[ $env ], $paypal_order_id, $order );
+        if ( is_wp_error( $checked ) ) {
+            $order->update_status( 'failed', $checked->get_error_message() );
+            wc_add_notice( $checked->get_error_message(), 'error' );
+            return array( 'result' => 'failure' );
         }
         
         // Get payment action
@@ -2430,12 +2388,14 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
                 $capture_id = ! empty( $capture_result['capture_id'] ) ? $capture_result['capture_id'] : $transaction_id;
                 $order->update_meta_data( '_paypal_capture_id', $capture_id );
                 $order->save();
-                
-                $order->payment_complete( $transaction_id );
-                /* translators: %s: PayPal transaction ID. */
-                $order->add_order_note( sprintf( __( 'PayPal Commerce payment completed. Transaction ID: %s', 'restore-paypal-standard-for-woocommerce' ), $transaction_id ) );
 
-                self::log( 'SUCCESS: Payment completed. Transaction ID: ' . $transaction_id . ', Capture ID: ' . $capture_id );
+                if ( $this->confirm_paypal_payment( $env, $onboarding[ $env ], $paypal_order_id, $order, 'captures' ) ) {
+                    $order->payment_complete( $transaction_id );
+                    /* translators: %s: PayPal transaction ID. */
+                    $order->add_order_note( sprintf( __( 'PayPal Commerce payment completed. Transaction ID: %s', 'restore-paypal-standard-for-woocommerce' ), $transaction_id ) );
+
+                    self::log( 'SUCCESS: Payment completed. Transaction ID: ' . $transaction_id . ', Capture ID: ' . $capture_id );
+                }
 
                 // Clear storage
                 if ( WC()->session ) {
@@ -2445,14 +2405,6 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
                 $customer_id = get_current_user_id();
                 if ( $customer_id ) {
                     delete_transient( 'paypal_commerce_order_' . $customer_id );
-                }
-                $guest_id = isset( $_COOKIE['woocommerce_cart_hash'] ) ? sanitize_text_field( wp_unslash( $_COOKIE['woocommerce_cart_hash'] ) ) : '';
-                // Validate cart hash format
-                if ( $guest_id && ! preg_match( '/^[a-f0-9]{32}$/', $guest_id ) ) {
-                    $guest_id = '';
-                }
-                if ( $guest_id ) {
-                    delete_transient( 'paypal_commerce_order_guest_' . $guest_id );
                 }
 
                 return array(
@@ -2500,17 +2452,18 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
 
                 $authorization_id = ! empty( $authorize_result['authorization_id'] ) ? $authorize_result['authorization_id'] : $paypal_order_id;
                 
-                // Store authorization ID
-                $order->update_meta_data( '_paypal_authorization_id', $authorization_id );
-                $order->update_meta_data( '_paypal_order_id', $paypal_order_id );
-                $order->set_transaction_id( $authorization_id );
-                
-                // Set order to on-hold for manual capture
-                /* translators: %s: PayPal authorization ID. */
-                $order->update_status( 'on-hold', sprintf( __( 'PayPal payment authorized (ID: %s). Capture the payment to complete the order.', 'restore-paypal-standard-for-woocommerce' ), $authorization_id ) );
-                $order->save();
+                if ( $this->confirm_paypal_payment( $env, $onboarding[ $env ], $paypal_order_id, $order, 'authorizations' ) ) {
+                    // Store authorization ID
+                    $order->update_meta_data( '_paypal_authorization_id', $authorization_id );
+                    $order->set_transaction_id( $authorization_id );
 
-                self::log( 'SUCCESS: Payment authorized. Authorization ID: ' . $authorization_id );
+                    // Set order to on-hold for manual capture
+                    /* translators: %s: PayPal authorization ID. */
+                    $order->update_status( 'on-hold', sprintf( __( 'PayPal payment authorized (ID: %s). Capture the payment to complete the order.', 'restore-paypal-standard-for-woocommerce' ), $authorization_id ) );
+                    $order->save();
+
+                    self::log( 'SUCCESS: Payment authorized. Authorization ID: ' . $authorization_id );
+                }
 
                 // Clear storage
                 if ( WC()->session ) {
@@ -2520,14 +2473,6 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
                 $customer_id = get_current_user_id();
                 if ( $customer_id ) {
                     delete_transient( 'paypal_commerce_order_' . $customer_id );
-                }
-                $guest_id = isset( $_COOKIE['woocommerce_cart_hash'] ) ? sanitize_text_field( wp_unslash( $_COOKIE['woocommerce_cart_hash'] ) ) : '';
-                // Validate cart hash format
-                if ( $guest_id && ! preg_match( '/^[a-f0-9]{32}$/', $guest_id ) ) {
-                    $guest_id = '';
-                }
-                if ( $guest_id ) {
-                    delete_transient( 'paypal_commerce_order_guest_' . $guest_id );
                 }
 
                 return array(
@@ -2542,6 +2487,71 @@ class WC_Gateway_PayPal_Commerce extends WC_Payment_Gateway {
                 return array( 'result' => 'failure' );
             }
         }
+    }
+
+    /**
+     * Reserve a PayPal order for a WooCommerce order, right before its payment
+     * is taken. The browser sends the PayPal order id, so it has to be one this
+     * store created, for this order's total, that no other order has used.
+     *
+     * @param string   $env             Environment.
+     * @param array    $onboarding      Onboarding data for $env.
+     * @param string   $paypal_order_id PayPal order id.
+     * @param WC_Order $order           Order.
+     * @return true|WP_Error
+     */
+    public function claim_paypal_order( $env, $onboarding, $paypal_order_id, $order ) {
+        $checked = $this->api->check_order( $env, $onboarding, $paypal_order_id, $order );
+        if ( is_wp_error( $checked ) ) {
+            return $checked;
+        }
+
+        if ( ! rpsfw_claim_payment( $paypal_order_id, $order->get_id(), true ) ) {
+            self::log( 'SECURITY: PayPal order ' . $paypal_order_id . ' was not created by this store, or another order used it. Refused for order #' . $order->get_id(), 'error' );
+            return new WP_Error( 'rpsfw_ppcp_not_claimed', __( 'Your PayPal approval is not valid for this order. Please refresh the page and approve the payment again.', 'restore-paypal-standard-for-woocommerce' ) );
+        }
+
+        // Lets PayPal's webhooks find the order if this request is cut off.
+        $order->update_meta_data( '_paypal_order_id', $paypal_order_id );
+        $order->save();
+        return true;
+    }
+
+    /**
+     * Confirm with PayPal what was just captured or authorized. When that can't
+     * be confirmed the order waits on hold for PayPal's webhook or the merchant.
+     *
+     * @param string   $env             Environment.
+     * @param array    $onboarding      Onboarding data for $env.
+     * @param string   $paypal_order_id PayPal order id.
+     * @param WC_Order $order           Order.
+     * @param string   $taken           'captures' or 'authorizations'.
+     * @return bool Whether the order may go ahead.
+     */
+    public function confirm_paypal_payment( $env, $onboarding, $paypal_order_id, $order, $taken ) {
+        $checked = $this->api->check_order( $env, $onboarding, $paypal_order_id, $order, $taken );
+        // PayPal's webhook may have completed the order in the meantime; doing
+        // it again would send the customer a second "order processing" email.
+        if ( 'captures' === $taken && ! rpsfw_order_still_needs_payment( $order ) ) {
+            return false;
+        }
+        if ( ! is_wp_error( $checked ) ) {
+            return true;
+        }
+
+        $note = $checked->get_error_message();
+        if ( 'rpsfw_ppcp_no_answer' === $checked->get_error_code() ) {
+            // An authorized order waits for the merchant to capture it anyway.
+            if ( 'authorizations' === $taken ) {
+                return true;
+            }
+            $note = __( 'PayPal accepted the payment but could not confirm its amount. This order will be marked paid when PayPal reports the payment. If that does not happen, check the payment in your PayPal account.', 'restore-paypal-standard-for-woocommerce' );
+        } elseif ( 'rpsfw_ppcp_pending' !== $checked->get_error_code() ) {
+            /* translators: %s: reason. */
+            $note = sprintf( __( 'Not marked paid: %s Check the payment in PayPal before completing this order.', 'restore-paypal-standard-for-woocommerce' ), $note );
+        }
+        $order->update_status( 'on-hold', $note );
+        return false;
     }
 
     /**

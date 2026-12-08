@@ -169,6 +169,18 @@ class rpsfw_Gateway_PayPal_Standard_PDT_Handler extends rpsfw_Gateway_PayPal_Sta
         // reverse one.
         $needs_verification = ! $order->has_status( wc_get_is_paid_statuses() );
 
+        // SECURITY: the visitor picks the transaction (the "tx" in the address),
+        // so it must be the payment of this very order. PayPal returns the
+        // "custom" field the order was sent with.
+        if ( $needs_verification ) {
+            $paid_order = ! empty( $details['custom'] ) ? $this->get_paypal_order( $details['custom'] ) : false;
+            if ( ! $paid_order || $paid_order->get_id() !== $order->get_id() ) {
+                rpsfw_Gateway_PayPal_Standard::log( 'PDT Response: the transaction does not belong to order #' . $order->get_id() . '.' );
+                rpsfw_note_unmatched_payment( $order, __( 'Not marked paid: the PayPal transaction sent for this order does not belong to it.', 'restore-paypal-standard-for-woocommerce' ) );
+                return false;
+            }
+        }
+
         // Validate that the money actually went to this store's PayPal account.
         // When a merchant email is configured the response MUST carry a
         // receiver_email to check against - a missing one cannot be treated as

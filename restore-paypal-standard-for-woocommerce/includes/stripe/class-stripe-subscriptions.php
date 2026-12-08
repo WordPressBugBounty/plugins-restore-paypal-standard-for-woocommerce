@@ -989,8 +989,10 @@ class RPSFW_Stripe_Subscriptions {
 					$existing_cus = is_object( $existing->customer ) ? $existing->customer->id : (string) $existing->customer;
 
 					// Same cart, still awaiting authentication: reuse it — never
-					// one an earlier order already paid with.
+					// one an earlier order already paid with, or one the checkout
+					// would refuse (made before 4.1.3).
 					if ( in_array( $existing->status, array( 'incomplete', 'trialing' ), true ) && '' !== $existing_sig && $existing_sig === $signature_hash
+						&& RPSFW_Stripe_API::is_from_this_site( $existing )
 						&& ! rpsfw_subscription_used_by_other_order( $existing->id ) ) {
 						RPSFW_Gateway_Stripe::log( 'Stripe subscriptions: reusing draft subscription ' . $candidate_sub . ' (cart unchanged).' );
 						if ( WC()->session ) {
@@ -1326,8 +1328,14 @@ class RPSFW_Stripe_Subscriptions {
 
 		// Independent multi-schedule subscriptions: the card was authenticated
 		// once via a SetupIntent; create the separate subscriptions off-session
-		// now. Detected by the session payload stashed at the AJAX setup step.
-		if ( WC()->session && WC()->session->get( 'rpsfw_stripe_pending_independent_schedules' ) ) {
+		// now. Detected by the session payload stashed at the AJAX setup step,
+		// unless that was left behind by another cart.
+		$schedules = WC()->session ? WC()->session->get( 'rpsfw_stripe_pending_independent_schedules' ) : null;
+		if ( $schedules && ! self::schedules_fit_order( $schedules, $order ) ) {
+			WC()->session->__unset( 'rpsfw_stripe_pending_independent_schedules' );
+			$schedules = null;
+		}
+		if ( $schedules ) {
 			try {
 				return $this->finalize_independent_subscriptions( $order );
 			} catch ( Exception $e ) {
@@ -1384,6 +1392,12 @@ class RPSFW_Stripe_Subscriptions {
 				) );
 			}
 
+			// It must also renew the way this cart says. Once that is checked and
+			// the subscription is on the order, it stays good.
+			if ( $order->get_meta( self::META_SUBSCRIPTION_ID ) !== $sub->id && ! $this->subscription_fits_cart( $sub ) ) {
+				throw new Exception( __( 'This payment does not match your order. Please refresh the page and try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
+
 			// Deferred confirmation (order-first flow). A paid subscription's
 			// first invoice PaymentIntent is still unconfirmed at this point
 			// (status 'incomplete') because, in the order-first flow, the
@@ -1397,7 +1411,7 @@ class RPSFW_Stripe_Subscriptions {
 			// Setup-mode flows (free trials / card-save) confirm before submit
 			// and therefore arrive here already 'trialing'/'active', so they
 			// skip this branch and complete immediately below — unchanged.
-			if ( 'incomplete' === $status ) {
+			if ( RPSFW_Stripe_API::subscription_awaits_first_payment( $sub ) ) {
 				// Only link a subscription made for this checkout (its first
 				// invoice bills this order's total): once linked, Stripe's
 				// webhook completes the order when it is paid.
@@ -1439,8 +1453,17 @@ class RPSFW_Stripe_Subscriptions {
 
 			// Paid (or trialing): only if the subscription was made for this
 			// checkout.
+			if ( ! RPSFW_Stripe_API::latest_invoice_is_paid( $sub ) ) {
+				throw new Exception( __( 'Your payment was not completed. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
+			if ( ! RPSFW_Stripe_API::subscription_has_card( $sub ) ) {
+				throw new Exception( __( 'Card was not authenticated. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
 			if ( ! RPSFW_Stripe_API::first_invoice_matches_order( $sub, $order ) ) {
 				throw new Exception( __( 'The payment amount did not match your order. Please contact us.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
+			if ( ! rpsfw_claim_payment( $sub->id, $order->get_id() ) ) {
+				throw new Exception( __( 'This payment was already used for another order. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
 			}
 
 			// A free trial's subscription is made when the checkout page loads
@@ -1450,13 +1473,13 @@ class RPSFW_Stripe_Subscriptions {
 
 			// Capture details on the parent order + WC subscription.
 			// Prefer the subscription's default_payment_method; fall back to
-			// the PaymentIntent that the customer confirmed on checkout (its id
-			// is posted back by the front end) since the invoice no longer
-			// exposes the PaymentIntent directly in modern API versions.
+			// the PaymentIntent that paid the invoice. That one is looked up on
+			// Stripe, not taken from the browser: refunds go to whatever is
+			// saved here.
+			$invoice_id        = ! empty( $sub->latest_invoice ) && isset( $sub->latest_invoice->id ) ? $sub->latest_invoice->id : '';
+			$refs              = RPSFW_Stripe_API::get_invoice_payment_refs( $invoice_id );
+			$payment_intent_id = $refs['payment_intent'];
 			$payment_method_id = '';
-			$payment_intent_id = ! empty( $_POST['rpsfw_stripe_payment_intent_id'] )
-				? sanitize_text_field( wp_unslash( $_POST['rpsfw_stripe_payment_intent_id'] ) )
-				: '';
 			if ( ! empty( $sub->default_payment_method ) ) {
 				$payment_method_id = is_object( $sub->default_payment_method ) ? $sub->default_payment_method->id : (string) $sub->default_payment_method;
 			} elseif ( ! empty( $payment_intent_id ) ) {
@@ -1465,8 +1488,6 @@ class RPSFW_Stripe_Subscriptions {
 					$payment_method_id = is_object( $pi->payment_method ) ? $pi->payment_method->id : (string) $pi->payment_method;
 				}
 			}
-
-			$invoice_id = ! empty( $sub->latest_invoice ) && isset( $sub->latest_invoice->id ) ? $sub->latest_invoice->id : '';
 
 			$order->update_meta_data( self::META_SUBSCRIPTION_ID, $sub->id );
 			if ( $customer_id ) {
@@ -1614,6 +1635,56 @@ class RPSFW_Stripe_Subscriptions {
 			wc_add_notice( $e->getMessage(), 'error' );
 			return array( 'result' => 'failure' );
 		}
+	}
+
+	/**
+	 * Whether a Stripe subscription renews the way the current cart says.
+	 *
+	 * @param \Stripe\Subscription $sub Subscription, latest_invoice expanded.
+	 * @return bool
+	 */
+	private function subscription_fits_cart( $sub ) {
+		$signature = WC()->cart && ! WC()->cart->is_empty() ? $this->build_signature_from_cart() : false;
+		if ( ! $signature || ! RPSFW_Stripe_API::subscription_has_schedule( $sub, $signature['interval'], $signature['interval_count'], $signature['trial_days'] ) ) {
+			return false;
+		}
+		// With nothing due today, maybe_reprice_trial_for_cart() sets the price.
+		return empty( $sub->latest_invoice->total )
+			|| (int) $sub->items->data[0]->price->unit_amount === RPSFW_Stripe_API::get_stripe_amount( $signature['recurring_amount'], $signature['currency'] );
+	}
+
+	/**
+	 * Whether the schedules saved when the payment form loaded are the ones in
+	 * this order: the same total today, and for each of its subscriptions the
+	 * same period and price.
+	 *
+	 * @param array    $data  Schedules from build_schedules_from_cart().
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	private static function schedules_fit_order( $data, $order ) {
+		$schedules     = isset( $data['schedules'] ) ? $data['schedules'] : array();
+		$subscriptions = wcs_get_subscriptions_for_order( $order );
+		if ( count( $schedules ) !== count( $subscriptions )
+			|| ! RPSFW_Stripe_API::amount_matches_order( RPSFW_Stripe_API::get_stripe_amount( $data['initial_total'], $data['currency'] ), $data['currency'], $order ) ) {
+			return false;
+		}
+		foreach ( $subscriptions as $subscription ) {
+			$found = false;
+			foreach ( $schedules as $key => $schedule ) {
+				if ( $schedule['period'] === $subscription->get_billing_period()
+					&& (int) $schedule['interval_count'] === (int) $subscription->get_billing_interval()
+					&& abs( (float) $schedule['recurring_amount'] - (float) $subscription->get_total() ) < 0.015 ) {
+					unset( $schedules[ $key ] );
+					$found = true;
+					break;
+				}
+			}
+			if ( ! $found ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -2461,9 +2532,9 @@ class RPSFW_Stripe_Subscriptions {
 			}
 
 			// Stamp the parent order id on the PaymentIntent (primary refund
-			// resolution path).
+			// resolution path), unless the payment was refused for that order.
 			$parent = $wc_sub->get_parent();
-			if ( $parent && ! empty( $refs['payment_intent'] ) ) {
+			if ( $parent && ! $parent->needs_payment() && ! empty( $refs['payment_intent'] ) ) {
 				RPSFW_Stripe_API::stamp_order_on_payment_intent( $refs['payment_intent'], $parent );
 			}
 		}
@@ -2594,6 +2665,10 @@ class RPSFW_Stripe_Subscriptions {
 				$parent_order ? rpsfw_get_order_payment_mode( $parent_order ) : rpsfw_current_webhook_mode(),
 				false
 			);
+			// (One invoice for several subscriptions covers more than this order.)
+			if ( ! $is_multi && isset( $invoice['total'], $invoice['currency'] ) ) {
+				rpsfw_set_renewal_total( $renewal_order, RPSFW_Stripe_API::format_stripe_amount( $invoice['total'], $invoice['currency'] ), $invoice['currency'] );
+			}
 			$was_active = $wc_sub->has_status( 'active' );
 			$renewal_order->payment_complete( $invoice_id );
 			rpsfw_wcs_record_renewal_payment( $wc_sub, $renewal_order, $was_active );
@@ -2881,8 +2956,8 @@ class RPSFW_Stripe_Subscriptions {
 			return;
 		}
 		$stripe_sub = RPSFW_Stripe_API::retrieve_subscription( $stripe_sub_id, array( 'expand' => array( 'latest_invoice' ) ) );
-		if ( is_wp_error( $stripe_sub ) ) {
-			return; // Can't check it: leave the order unpaid.
+		if ( is_wp_error( $stripe_sub ) || ! RPSFW_Stripe_API::latest_invoice_is_paid( $stripe_sub ) ) {
+			return; // Not paid, or can't check it: leave the order unpaid.
 		}
 		if ( empty( $stripe_sub->metadata->rpsfw_independent_subscriptions )
 			&& ! RPSFW_Stripe_API::first_invoice_matches_order( $stripe_sub, $parent ) ) {
@@ -2894,6 +2969,12 @@ class RPSFW_Stripe_Subscriptions {
 					$stripe_sub_id
 				)
 			);
+			return;
+		}
+
+		// (The checkout for several subscriptions saves only the first one on
+		// the order, and charges them itself.)
+		if ( empty( $stripe_sub->metadata->rpsfw_independent_subscriptions ) && ! rpsfw_claim_payment( $stripe_sub_id, $parent->get_id() ) ) {
 			return;
 		}
 

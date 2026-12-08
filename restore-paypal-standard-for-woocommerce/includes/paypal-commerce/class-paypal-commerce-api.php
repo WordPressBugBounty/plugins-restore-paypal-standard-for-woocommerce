@@ -496,137 +496,65 @@ class WC_PayPal_Commerce_API {
     }
 
     /**
-     * Validate PayPal order amount against expected amount.
+     * Ask PayPal whether a PayPal order is for what a WooCommerce order costs.
      *
-     * Compares the PayPal order amount with the expected WooCommerce order/cart total
-     * to prevent amount manipulation attacks. Uses a small tolerance for rounding differences.
+     * Asked before taking the payment and again after it: until it is paid, a
+     * buyer can change a PayPal order from their own browser.
      *
-     * @param string $env Environment (sandbox or live).
-     * @param array  $onboarding Onboarding data.
-     * @param string $paypal_order_id PayPal order ID.
-     * @param float  $expected_amount Expected amount from WooCommerce.
-     * @param string $expected_currency Expected currency code.
-     * @param float  $tolerance Optional. Tolerance for rounding differences. Default 0.01.
-     * @return array Validation result with 'valid' boolean and 'message' string.
+     * @param string   $env             Environment (sandbox or live).
+     * @param array    $onboarding      Onboarding data.
+     * @param string   $paypal_order_id PayPal order id.
+     * @param WC_Order $order           WooCommerce order.
+     * @param string   $taken           'captures' or 'authorizations' once the payment was taken.
+     * @return true|WP_Error
      */
-    public function validate_order_amount( $env, $onboarding, $paypal_order_id, $expected_amount, $expected_currency, $tolerance = 0.01 ) {
-        WC_Gateway_PayPal_Commerce::log( sprintf(
-            'Validating order amount. PayPal Order ID: %s, Expected: %s %s',
-            $paypal_order_id,
-            $expected_amount,
-            $expected_currency
-        ) );
-
-        // Get PayPal order details
-        $order_details = $this->get_order_details( $env, $onboarding, $paypal_order_id );
-
-        // If we can't get order details, log warning but allow payment to proceed
-        // This prevents blocking legitimate payments due to API issues
-        if ( empty( $order_details ) ) {
-            WC_Gateway_PayPal_Commerce::log( 'Could not retrieve PayPal order details for validation - proceeding with payment', 'warning' );
-            return array(
-                'valid'   => true,
-                'message' => 'Validation skipped - could not retrieve order details',
-                'skipped' => true,
-            );
+    public function check_order( $env, $onboarding, $paypal_order_id, $order, $taken = '' ) {
+        $details = $this->get_order_details( $env, $onboarding, $paypal_order_id );
+        if ( empty( $details ) ) {
+            $details = $this->get_order_details( $env, $onboarding, $paypal_order_id );
         }
 
-        // Extract amount from PayPal order
-        // PayPal Orders API v2 structure: purchase_units[0].amount.value and purchase_units[0].amount.currency_code
-        $paypal_amount = null;
-        $paypal_currency = null;
-
-        if ( ! empty( $order_details['purchase_units'][0]['amount'] ) ) {
-            $amount_data = $order_details['purchase_units'][0]['amount'];
-            $paypal_amount = isset( $amount_data['value'] ) ? floatval( $amount_data['value'] ) : null;
-            $paypal_currency = isset( $amount_data['currency_code'] ) ? strtoupper( $amount_data['currency_code'] ) : null;
+        // Exactly the order we asked about, with the one part we gave it.
+        $units = isset( $details['purchase_units'] ) ? (array) $details['purchase_units'] : array();
+        if ( 1 !== count( $units ) || ! isset( $units[0]['amount']['value'], $units[0]['amount']['currency_code'] )
+            || ( isset( $details['id'] ) && $details['id'] !== $paypal_order_id ) ) {
+            WC_Gateway_PayPal_Commerce::log( 'PayPal did not confirm PayPal order ' . $paypal_order_id . ' for order #' . $order->get_id(), 'error' );
+            return new WP_Error( empty( $details ) ? 'rpsfw_ppcp_no_answer' : 'rpsfw_ppcp_invalid', __( 'PayPal did not confirm this payment. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
         }
 
-        // If amount data is missing, log and allow payment
-        if ( is_null( $paypal_amount ) || is_null( $paypal_currency ) ) {
-            WC_Gateway_PayPal_Commerce::log( 'PayPal order missing amount data - proceeding with payment', 'warning' );
-            return array(
-                'valid'   => true,
-                'message' => 'Validation skipped - PayPal order missing amount data',
-                'skipped' => true,
-            );
+        $amount  = $units[0]['amount'];
+        $payment = $taken && isset( $units[0]['payments'][ $taken ][0] ) ? $units[0]['payments'][ $taken ][0] : array();
+        if ( isset( $payment['amount']['value'], $payment['amount']['currency_code'] ) ) {
+            $amount = $payment['amount'];
         }
-
-        WC_Gateway_PayPal_Commerce::log( sprintf(
-            'PayPal order amount: %s %s',
-            $paypal_amount,
-            $paypal_currency
-        ) );
-
-        // Normalize expected values
-        $expected_amount = floatval( $expected_amount );
-        $expected_currency = strtoupper( $expected_currency );
-
-        // Check currency match
-        if ( $paypal_currency !== $expected_currency ) {
-            WC_Gateway_PayPal_Commerce::log( sprintf(
-                'SECURITY: Currency mismatch! PayPal: %s, Expected: %s. PayPal Order ID: %s',
-                $paypal_currency,
-                $expected_currency,
-                $paypal_order_id
-            ), 'error' );
-
-            return array(
-                'valid'           => false,
-                'message'         => sprintf(
-                    /* translators: %1$s: expected currency, %2$s: currency returned by PayPal. */
-                    __( 'Payment validation failed: Currency mismatch. Expected %1$s but PayPal order has %2$s.', 'restore-paypal-standard-for-woocommerce' ),
-                    $expected_currency,
-                    $paypal_currency
-                ),
-                'paypal_amount'   => $paypal_amount,
-                'paypal_currency' => $paypal_currency,
-                'expected_amount' => $expected_amount,
-                'expected_currency' => $expected_currency,
-            );
-        }
-
-        // Check amount match with tolerance
-        $amount_difference = abs( $paypal_amount - $expected_amount );
-
-        if ( $amount_difference > $tolerance ) {
-            WC_Gateway_PayPal_Commerce::log( sprintf(
-                'SECURITY: Amount mismatch! PayPal: %s, Expected: %s, Difference: %s. PayPal Order ID: %s',
-                $paypal_amount,
-                $expected_amount,
-                $amount_difference,
-                $paypal_order_id
-            ), 'error' );
-
-            return array(
-                'valid'           => false,
-                'message'         => sprintf(
+        if ( ! rpsfw_amount_matches_order( $amount['value'], $amount['currency_code'], $order ) ) {
+            WC_Gateway_PayPal_Commerce::log( sprintf( 'SECURITY: PayPal order %s is for %s %s, but order #%d costs %s %s.', $paypal_order_id, $amount['value'], $amount['currency_code'], $order->get_id(), $order->get_total(), $order->get_currency() ), 'error' );
+            return new WP_Error(
+                'rpsfw_ppcp_amount',
+                sprintf(
                     /* translators: %1$s: expected amount, %2$s: expected currency, %3$s: amount returned by PayPal, %4$s: currency returned by PayPal. */
                     __( 'Payment validation failed: Amount mismatch. Expected %1$s %2$s but PayPal order has %3$s %4$s.', 'restore-paypal-standard-for-woocommerce' ),
-                    number_format( $expected_amount, 2 ),
-                    $expected_currency,
-                    number_format( $paypal_amount, 2 ),
-                    $paypal_currency
-                ),
-                'paypal_amount'   => $paypal_amount,
-                'paypal_currency' => $paypal_currency,
-                'expected_amount' => $expected_amount,
-                'expected_currency' => $expected_currency,
-                'difference'      => $amount_difference,
+                    number_format( (float) $order->get_total(), 2 ),
+                    $order->get_currency(),
+                    number_format( (float) $amount['value'], 2 ),
+                    $amount['currency_code']
+                )
             );
         }
 
-        WC_Gateway_PayPal_Commerce::log( 'Order amount validation passed' );
+        // A capture can still be pending, for example an eCheck or a review.
+        if ( 'captures' === $taken && isset( $payment['status'] ) && 'COMPLETED' !== $payment['status'] ) {
+            return new WP_Error(
+                'rpsfw_ppcp_pending',
+                sprintf(
+                    /* translators: %s: PayPal payment status. */
+                    __( 'The PayPal payment is not completed yet (status: %s). This order will be marked paid when PayPal reports the payment.', 'restore-paypal-standard-for-woocommerce' ),
+                    $payment['status']
+                )
+            );
+        }
 
-        return array(
-            'valid'           => true,
-            'message'         => 'Amount validation passed',
-            'paypal_amount'   => $paypal_amount,
-            'paypal_currency' => $paypal_currency,
-            'expected_amount' => $expected_amount,
-            'expected_currency' => $expected_currency,
-            'difference'      => $amount_difference,
-        );
+        return true;
     }
 
     /**

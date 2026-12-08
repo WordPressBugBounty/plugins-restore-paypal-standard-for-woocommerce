@@ -401,6 +401,8 @@ class WC_PayPal_Commerce_Subscriptions {
 				throw new Exception( __( 'PayPal did not return an approval URL.', 'restore-paypal-standard-for-woocommerce' ) );
 			}
 
+			rpsfw_register_payment( $response['subscription_id'] );
+
 			// Stash the subscription id in session so process_payment can finalize it.
 			WC()->session->set( 'rpsfw_ppcp_pending_subscription_id', $response['subscription_id'] );
 			WC()->session->set( 'rpsfw_ppcp_pending_plan_id', $plan['plan_id'] );
@@ -527,6 +529,16 @@ class WC_PayPal_Commerce_Subscriptions {
 				'error'
 			);
 			throw new Exception( esc_html__( 'Your PayPal approval does not match this order. Please click the PayPal button and approve again.', 'restore-paypal-standard-for-woocommerce' ) );
+		}
+
+		// Only a subscription this store created: one a buyer makes in their own
+		// browser can be on our plan and still bill other prices. It was noted
+		// when it was created, or is in this visitor's session (before 4.1.3).
+		if ( WC()->session && WC()->session->get( 'rpsfw_ppcp_pending_subscription_id' ) === $subscription_id ) {
+			rpsfw_register_payment( $subscription_id );
+		}
+		if ( ! rpsfw_claim_payment( $subscription_id, $order->get_id(), true ) ) {
+			throw new Exception( esc_html__( 'This payment was already used for another order. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
 		}
 
 		$plan_id    = isset( $details['plan_id'] ) ? $details['plan_id'] : ( WC()->session ? WC()->session->get( 'rpsfw_ppcp_pending_plan_id' ) : '' );
@@ -1466,6 +1478,10 @@ class WC_PayPal_Commerce_Subscriptions {
 		}
 		$renewal_order->set_payment_method( $this->gateway->id );
 		$renewal_order->set_payment_method_title( $this->gateway->get_title() );
+
+		if ( ! empty( $resource['amount']['total'] ) && ! empty( $resource['amount']['currency'] ) ) {
+			rpsfw_set_renewal_total( $renewal_order, $resource['amount']['total'], $resource['amount']['currency'] );
+		}
 
 		$txn_id     = isset( $resource['id'] ) ? $resource['id'] : $paypal_subscription_id;
 		$was_active = $wc_subscription->has_status( 'active' );

@@ -704,40 +704,138 @@ function rpsfw_subscription_used_by_other_order( $processor_sub_id, $order_id = 
 	}
 
 	// Every checkout path also stores the subscription id as the order's
-	// transaction id (this covers WooCommerce Subscriptions orders).
-	$paid_statuses = array_merge( wc_get_is_paid_statuses(), array( 'on-hold', 'refunded' ) );
-	$orders        = wc_get_orders(
-		array(
-			'transaction_id' => $processor_sub_id,
-			'status'         => $paid_statuses,
-			'exclude'        => array( (int) $order_id ),
-			'limit'          => 1,
-			'return'         => 'ids',
-		)
-	);
-	if ( ! empty( $orders ) ) {
-		return true;
+	// transaction id (this covers WooCommerce Subscriptions orders), and as
+	// the order's subscription id, which stays in place when a webhook
+	// completes the order with the invoice id as its transaction id.
+	return rpsfw_payment_used_by_other_order( $processor_sub_id, $order_id, array( '_rpsfw_stripe_subscription_id', '_rpsfw_ppcp_subscription_id' ) );
+}
+
+/**
+ * Whether a processor payment already paid for an order other than $order_id.
+ *
+ * @param string   $payment_id Processor id of the payment.
+ * @param int      $order_id   Order being paid; 0 when there is none yet.
+ * @param string[] $meta_keys  Order meta that can hold the id, besides the transaction id.
+ * @return bool
+ */
+function rpsfw_payment_used_by_other_order( $payment_id, $order_id, $meta_keys ) {
+	if ( '' === (string) $payment_id ) {
+		return false;
 	}
 
-	// ...and as the order's subscription id, which stays in place when a
-	// webhook completes the order with the invoice id as its transaction id.
-	foreach ( array( '_rpsfw_stripe_subscription_id', '_rpsfw_ppcp_subscription_id' ) as $meta_key ) {
-		$orders = wc_get_orders(
-			array(
-				'meta_key'   => $meta_key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => $processor_sub_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				'status'     => $paid_statuses,
-				'exclude'    => array( (int) $order_id ),
-				'limit'      => 1,
-				'return'     => 'ids',
-			)
+	$accepted = array_merge( wc_get_is_paid_statuses(), array( 'on-hold', 'refunded' ) );
+	$filters  = array(
+		array( 'status' => $accepted ),
+		// Paid once, and cancelled, failed or in the trash since.
+		array(
+			'status'    => array_merge( array_keys( wc_get_order_statuses() ), array( 'trash' ) ),
+			'date_paid' => '>1',
+		),
+	);
+	$lookups  = array( array( 'transaction_id' => $payment_id ) );
+	foreach ( $meta_keys as $meta_key ) {
+		$lookups[] = array(
+			'meta_key'   => $meta_key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			'meta_value' => $payment_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
 		);
-		if ( ! empty( $orders ) ) {
-			return true;
+	}
+
+	foreach ( $lookups as $lookup ) {
+		foreach ( $filters as $filter ) {
+			$orders = wc_get_orders(
+				array_merge(
+					array(
+						'type'    => 'shop_order',
+						'exclude' => array( (int) $order_id ),
+						'limit'   => 1,
+						'return'  => 'ids',
+					),
+					$lookup,
+					$filter
+				)
+			);
+			if ( ! empty( $orders ) ) {
+				return true;
+			}
 		}
 	}
 
 	return false;
+}
+
+/**
+ * Note that this store created a PayPal order or subscription, so that
+ * rpsfw_claim_payment() can tell it from one a buyer made in their own
+ * browser (paying someone else, or on other terms).
+ *
+ * @param string $payment_id PayPal order or subscription id.
+ */
+function rpsfw_register_payment( $payment_id ) {
+	global $wpdb;
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", 'rpsfw_payment_claim_' . md5( (string) $payment_id ), time() . ':0' ) );
+}
+
+/**
+ * Reserve a processor payment for one order, right before it is used.
+ *
+ * The order lookups above can't see an order that another request is
+ * completing at this very moment, so two requests sent together could both
+ * use one payment. Here the database lets only one of them through.
+ *
+ * @param string $payment_id Processor id of the payment.
+ * @param int    $order_id   Order it pays for.
+ * @param bool   $registered Only accept a payment this store created (see
+ *                           rpsfw_register_payment()).
+ * @return bool False when another order has it, or this store didn't create it.
+ */
+function rpsfw_claim_payment( $payment_id, $order_id, $registered = false ) {
+	global $wpdb;
+
+	if ( ! $registered ) {
+		rpsfw_register_payment( $payment_id );
+	}
+
+	$name = 'rpsfw_payment_claim_' . md5( (string) $payment_id );
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value LIKE %s", time() . ':' . (int) $order_id, $name, '%:0' ) );
+	if ( $claimed ) {
+		return true;
+	}
+
+	// The same order may try again (after a declined card, for example).
+	$holder = explode( ':', (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) ) );
+	// phpcs:enable
+	return isset( $holder[1] ) && (int) $holder[1] === (int) $order_id;
+}
+
+/**
+ * Daily: forget reservations no checkout can still be using. From then on the
+ * paid order itself shows that its payment was used.
+ */
+function rpsfw_delete_old_payment_claims() {
+	global $wpdb;
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_value < %s", $wpdb->esc_like( 'rpsfw_payment_claim_' ) . '%', (string) ( time() - 2 * WEEK_IN_SECONDS ) ) );
+}
+add_action( 'delete_expired_transients', 'rpsfw_delete_old_payment_claims' );
+
+/**
+ * Whether an amount reported by PayPal is what an order costs.
+ *
+ * @param mixed    $amount   Amount.
+ * @param string   $currency Currency code.
+ * @param WC_Order $order    Order.
+ * @return bool
+ */
+function rpsfw_amount_matches_order( $amount, $currency, $order ) {
+	$currency = strtoupper( (string) $currency );
+	if ( strtoupper( $order->get_currency() ) !== $currency ) {
+		return false;
+	}
+	// A cent for rounding. PayPal takes no decimals in these currencies.
+	$tolerance = in_array( $currency, array( 'HUF', 'JPY', 'TWD' ), true ) ? 1 : 0.01;
+	return round( abs( (float) $amount - (float) $order->get_total() ), 2 ) <= $tolerance;
 }
 
 /**
@@ -774,6 +872,32 @@ function rpsfw_wcs_record_renewal_payment( $subscription, $renewal_order, $was_a
 	if ( $was_active && is_callable( array( $subscription, 'payment_complete_for_order' ) ) ) {
 		$subscription->payment_complete_for_order( $renewal_order );
 	}
+}
+
+/**
+ * Make a WooCommerce Subscriptions renewal order show what PayPal or Stripe
+ * really charged. WooCommerce fills in the subscription's own price, which is
+ * wrong when the price was changed on only one side. (Built-in subscriptions
+ * already work this way.)
+ *
+ * @param WC_Order $renewal_order Renewal order, not paid yet.
+ * @param float    $amount        Amount charged.
+ * @param string   $currency      Currency it was charged in.
+ */
+function rpsfw_set_renewal_total( $renewal_order, $amount, $currency ) {
+	if ( rpsfw_amount_matches_order( $amount, $currency, $renewal_order ) ) {
+		return;
+	}
+	$renewal_order->add_order_note(
+		sprintf(
+			/* translators: 1: amount charged, 2: price of the renewal */
+			__( 'This renewal was charged at %1$s instead of %2$s. The order total was set to the amount charged. Check the price of the subscription.', 'restore-paypal-standard-for-woocommerce' ),
+			wp_strip_all_tags( wc_price( $amount, array( 'currency' => strtoupper( $currency ) ) ) ),
+			wp_strip_all_tags( wc_price( $renewal_order->get_total(), array( 'currency' => $renewal_order->get_currency() ) ) )
+		)
+	);
+	$renewal_order->set_currency( strtoupper( $currency ) );
+	$renewal_order->set_total( $amount );
 }
 
 /**

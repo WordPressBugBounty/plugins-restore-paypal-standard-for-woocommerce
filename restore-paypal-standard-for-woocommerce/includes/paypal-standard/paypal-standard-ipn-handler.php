@@ -225,6 +225,14 @@ class rpsfw_Gateway_PayPal_Standard_IPN_Handler extends rpsfw_Gateway_PayPal_Sta
             exit;
         }
 
+        // SECURITY: anyone can send a genuine IPN again, and PayPal will confirm
+        // it every time. One that already paid this order must not revive it
+        // after a refund or cancellation.
+        if ( $order->get_date_paid() && ! empty( $posted['txn_id'] ) && $order->get_transaction_id() === $posted['txn_id'] ) {
+            rpsfw_Gateway_PayPal_Standard::log( 'Aborting, transaction ' . $posted['txn_id'] . ' already paid order #' . $order->get_id() . '.' );
+            exit;
+        }
+
         $this->validate_transaction_type( $posted['txn_type'] );
         $this->validate_currency( $order, $posted['mc_currency'] );
         $this->validate_amount( $order, $posted['mc_gross'] );

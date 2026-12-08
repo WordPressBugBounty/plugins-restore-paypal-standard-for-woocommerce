@@ -162,6 +162,7 @@ class RPSFW_Stripe_API {
             'rpsfw_site_url' => untrailingslashit( home_url() ),
             'rpsfw_mode'     => $mode,
             'rpsfw_plugin'   => 'rpsfw',
+            'rpsfw_site'     => self::get_site_token(),
         );
 
         if ( $shared_secret ) {
@@ -169,6 +170,38 @@ class RPSFW_Stripe_API {
         }
 
         return $meta;
+    }
+
+    /**
+     * Marks what this site creates on Stripe. Other shops and plugins can take
+     * payments on the same Stripe account, and those must not pay for orders
+     * here. (The site's address won't do: multilingual plugins change it.)
+     *
+     * @return string
+     */
+    private static function get_site_token() {
+        return wp_hash( 'rpsfw-stripe-site-' . get_current_blog_id() );
+    }
+
+    /**
+     * Whether this site created a PaymentIntent or subscription.
+     *
+     * @param object $object Stripe object.
+     * @return bool
+     */
+    public static function is_from_this_site( $object ) {
+        return hash_equals( self::get_site_token(), self::get_metadata( $object, 'rpsfw_site' ) );
+    }
+
+    /**
+     * Read one metadata value off a Stripe object.
+     *
+     * @param object $object Stripe object.
+     * @param string $key    Metadata key.
+     * @return string '' when it isn't there.
+     */
+    private static function get_metadata( $object, $key ) {
+        return isset( $object->metadata->$key ) ? (string) $object->metadata->$key : '';
     }
 
     /**
@@ -1037,6 +1070,133 @@ class RPSFW_Stripe_API {
     }
 
     /**
+     * Whether a Stripe amount is what an order costs, give or take a cent of
+     * rounding.
+     *
+     * @param int      $amount   Amount in the smallest currency unit.
+     * @param string   $currency Currency code.
+     * @param WC_Order $order    Order.
+     * @return bool
+     */
+    public static function amount_matches_order( $amount, $currency, $order ) {
+        return strtoupper( $order->get_currency() ) === strtoupper( (string) $currency )
+            && abs( (int) $amount - self::get_stripe_amount( $order->get_total(), $order->get_currency() ) ) <= 1;
+    }
+
+    // -----------------------------------------------------------------------
+    //  One payment, one order.
+    //
+    //  A PaymentIntent is linked to its order on Stripe (order id + key in the
+    //  intent's metadata) while it is still unpaid, and can only ever complete
+    //  that order. The shopper's browser sends us intent ids, but it can't
+    //  change this link, and neither can deleting the order here or running a
+    //  second shop on the same Stripe account.
+    // -----------------------------------------------------------------------
+
+    /**
+     * Whether nothing has been paid on a PaymentIntent yet.
+     *
+     * @param \Stripe\PaymentIntent $intent PaymentIntent.
+     * @return bool
+     */
+    public static function intent_is_unpaid( $intent ) {
+        return in_array( $intent->status, array( 'requires_payment_method', 'requires_confirmation', 'requires_action' ), true );
+    }
+
+    /**
+     * Link an unpaid PaymentIntent to the order it is going to pay for. A
+     * shopper whose cart changed can bring the same unpaid intent to a new
+     * order; the old order then loses it.
+     *
+     * @param \Stripe\PaymentIntent $intent Unpaid PaymentIntent.
+     * @param WC_Order              $order  Order.
+     * @return true|WP_Error
+     */
+    public static function link_intent_to_order( $intent, $order ) {
+        $error = new WP_Error( 'rpsfw_stripe_not_linked', __( 'Your payment could not be started. Please refresh the page and try again.', 'restore-paypal-standard-for-woocommerce' ) );
+
+        // Intents from the "pay for order" page are made for that order only.
+        $made_for = (int) self::get_metadata( $intent, 'order_id' );
+        if ( ! self::is_from_this_site( $intent ) || ( $made_for && $made_for !== $order->get_id() ) ) {
+            RPSFW_Gateway_Stripe::log( 'SECURITY: PaymentIntent ' . $intent->id . ' was not made for a checkout of order #' . $order->get_id() . '.', 'error' );
+            return $error;
+        }
+
+        $link   = array(
+            'rpsfw_order_id'  => (string) $order->get_id(),
+            'rpsfw_order_key' => (string) $order->get_order_key(),
+        );
+        $before = array(
+            'rpsfw_order_id'  => self::get_metadata( $intent, 'rpsfw_order_id' ),
+            'rpsfw_order_key' => self::get_metadata( $intent, 'rpsfw_order_key' ),
+        );
+        if ( $link === $before ) {
+            return true;
+        }
+
+        $client = self::get_client();
+        if ( ! $client ) {
+            return $error;
+        }
+        try {
+            $updated = $client->paymentIntents->update( $intent->id, array( 'metadata' => $link ) );
+            if ( self::intent_is_unpaid( $updated ) ) {
+                return true;
+            }
+            // It was paid at this very moment, so for the order it was linked
+            // to until now. Give it back.
+            RPSFW_Gateway_Stripe::log( 'SECURITY: PaymentIntent ' . $intent->id . ' was paid while order #' . $order->get_id() . ' asked for it.', 'error' );
+            $client->paymentIntents->update( $intent->id, array( 'metadata' => $before ) );
+        } catch ( \Exception $e ) {
+            RPSFW_Gateway_Stripe::log( 'Could not link PaymentIntent ' . $intent->id . ' to order #' . $order->get_id() . ': ' . $e->getMessage(), 'error' );
+        }
+        return $error;
+    }
+
+    /**
+     * Check that a paid (or authorized) PaymentIntent is this order's payment.
+     *
+     * @param \Stripe\PaymentIntent $intent       PaymentIntent.
+     * @param WC_Order              $order        Order it should complete.
+     * @param bool                  $from_webhook Whether $intent is Stripe's own notice of the
+     *                                            payment, which shows the link as it was then.
+     * @return true|WP_Error
+     */
+    public static function check_paid_intent( $intent, $order, $from_webhook = false ) {
+        $linked_id = self::get_metadata( $intent, 'rpsfw_order_id' );
+        // The order's side of the link, saved by its checkout.
+        $on_order = $order->get_meta( '_rpsfw_stripe_payment_intent_id' ) === $intent->id;
+
+        if ( '' !== $linked_id ) {
+            // (An intent made on the "pay for order" page is linked from the
+            // start, so it has no checkout to save it on the order.)
+            $belongs = (int) $linked_id === $order->get_id()
+                && hash_equals( (string) $order->get_order_key(), self::get_metadata( $intent, 'rpsfw_order_key' ) )
+                && ( $on_order || $from_webhook || (int) self::get_metadata( $intent, 'order_id' ) === $order->get_id() );
+        } else {
+            // Started before version 4.1.3, which added the link on Stripe.
+            $belongs = $on_order
+                && ! rpsfw_payment_used_by_other_order( $intent->id, $order->get_id(), array( '_rpsfw_stripe_payment_intent_id' ) )
+                && rpsfw_claim_payment( $intent->id, $order->get_id() );
+        }
+        if ( ! $belongs ) {
+            return new WP_Error( 'rpsfw_stripe_other_order', __( 'This payment belongs to another order. Please refresh the page and try again.', 'restore-paypal-standard-for-woocommerce' ) );
+        }
+
+        if ( ! self::amount_matches_order( $intent->amount, $intent->currency, $order ) ) {
+            return new WP_Error( 'rpsfw_stripe_amount', __( 'The payment amount did not match your order. Please contact us.', 'restore-paypal-standard-for-woocommerce' ) );
+        }
+
+        // An intent still says "succeeded" after its money went back.
+        $charge = self::get_charge_from_intent( $intent );
+        if ( $charge && ( ! empty( $charge->amount_refunded ) || ! empty( $charge->disputed ) ) ) {
+            return new WP_Error( 'rpsfw_stripe_refunded', __( 'This payment was refunded or disputed. Please contact us.', 'restore-paypal-standard-for-woocommerce' ) );
+        }
+
+        return true;
+    }
+
+    /**
      * Whether a checkout subscription was made for this order: both
      * subscription checkouts make its first invoice bill exactly what
      * WooCommerce charges today, so a different total means the
@@ -1048,13 +1208,77 @@ class RPSFW_Stripe_API {
      * @return bool
      */
     public static function first_invoice_matches_order( $sub, $order ) {
-        $invoice_cents = isset( $sub->latest_invoice->total ) ? (int) $sub->latest_invoice->total : 0;
-        $order_cents   = self::get_stripe_amount( $order->get_total(), $order->get_currency() );
-        if ( abs( $invoice_cents - $order_cents ) <= 1 ) {
+        $total    = isset( $sub->latest_invoice->total ) ? (int) $sub->latest_invoice->total : 0;
+        $currency = isset( $sub->latest_invoice->currency ) ? $sub->latest_invoice->currency : '';
+        if ( self::amount_matches_order( $total, $currency, $order ) ) {
             return true;
         }
 
-        RPSFW_Gateway_Stripe::log( sprintf( 'SECURITY: first invoice of %s (%d) does not match order #%d (%d).', $sub->id, $invoice_cents, $order->get_id(), $order_cents ), 'error' );
+        RPSFW_Gateway_Stripe::log( sprintf( 'SECURITY: first invoice of %s (%d %s) does not match order #%d (%s %s).', $sub->id, $total, $currency, $order->get_id(), $order->get_total(), $order->get_currency() ), 'error' );
+        return false;
+    }
+
+    /**
+     * Whether a checkout subscription still waits for the shopper to pay its
+     * first invoice.
+     *
+     * @param \Stripe\Subscription $sub Subscription, latest_invoice expanded.
+     * @return bool
+     */
+    public static function subscription_awaits_first_payment( $sub ) {
+        return 'incomplete' === $sub->status
+            || ( ! self::latest_invoice_is_paid( $sub )
+                && isset( $sub->latest_invoice->billing_reason ) && 'subscription_create' === $sub->latest_invoice->billing_reason );
+    }
+
+    /**
+     * Whether a subscription's latest invoice is paid. An active subscription
+     * can have an unpaid one: when a free trial ends, Stripe first drafts the
+     * invoice and only charges it later.
+     *
+     * @param \Stripe\Subscription $sub Subscription, latest_invoice expanded.
+     * @return bool
+     */
+    public static function latest_invoice_is_paid( $sub ) {
+        return isset( $sub->latest_invoice->status ) && 'paid' === $sub->latest_invoice->status;
+    }
+
+    /**
+     * Whether a subscription has a card to charge later. One that was paid
+     * today does. When nothing is due today, Stripe keeps a SetupIntent waiting
+     * on it until the shopper saves a card.
+     *
+     * @param \Stripe\Subscription $sub Subscription, latest_invoice and
+     *                                  pending_setup_intent expanded.
+     * @return bool
+     */
+    public static function subscription_has_card( $sub ) {
+        return ! empty( $sub->latest_invoice->total )
+            || empty( $sub->pending_setup_intent )
+            || ( isset( $sub->pending_setup_intent->status ) && in_array( $sub->pending_setup_intent->status, array( 'succeeded', 'processing' ), true ) );
+    }
+
+    /**
+     * Whether this site made a subscription with the given schedule. One with
+     * the same price today but a longer period or free trial would bill the
+     * shopper less than the order says.
+     *
+     * @param \Stripe\Subscription $sub            Subscription.
+     * @param string               $interval       day|week|month|year.
+     * @param int                  $interval_count Number of intervals between payments.
+     * @param int                  $trial_days     Length of the free trial, 0 for none.
+     * @return bool
+     */
+    public static function subscription_has_schedule( $sub, $interval, $interval_count, $trial_days ) {
+        $billing = isset( $sub->items->data[0]->price->recurring ) ? $sub->items->data[0]->price->recurring : null;
+        $trial   = ! empty( $sub->trial_end ) ? (int) $sub->trial_end - (int) $sub->trial_start : 0;
+        if ( self::is_from_this_site( $sub ) && $billing
+            && $billing->interval === $interval && (int) $billing->interval_count === (int) $interval_count
+            && abs( $trial - (int) $trial_days * DAY_IN_SECONDS ) < DAY_IN_SECONDS / 2 ) {
+            return true;
+        }
+
+        RPSFW_Gateway_Stripe::log( 'SECURITY: ' . $sub->id . ' does not have the billing schedule of the order it was sent for.', 'error' );
         return false;
     }
 

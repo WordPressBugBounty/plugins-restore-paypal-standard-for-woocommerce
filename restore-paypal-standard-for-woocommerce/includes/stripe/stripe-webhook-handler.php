@@ -157,6 +157,24 @@ function rpsfw_stripe_webhook_handler() {
         exit;
     }
 
+    // SECURITY: the test key must never count for live orders. A live event
+    // signed with it is only used if Stripe has that event, and then as Stripe
+    // has it.
+    if ( 'test' === $verified_mode && ! empty( $event['livemode'] ) ) {
+        $client   = RPSFW_Stripe_API::get_client( 'live' );
+        $event_id = isset( $event['id'] ) && is_string( $event['id'] ) ? $event['id'] : '';
+        try {
+            $event = $client && $event_id ? $client->events->retrieve( $event_id )->toArray() : array();
+        } catch ( \Exception $e ) {
+            $event = array();
+        }
+        if ( empty( $event['livemode'] ) || empty( $event['type'] ) ) {
+            RPSFW_Gateway_Stripe::log( 'SECURITY: refused a live webhook event signed with the test key.', 'error' );
+            status_header( 401 );
+            exit;
+        }
+    }
+
     // The event itself is authoritative about its mode; fall back to whichever
     // secret verified it. Everything downstream — API lookups, refunds, the
     // order-mode guard — keys off this rather than the gateway setting.
@@ -329,15 +347,11 @@ function rpsfw_stripe_get_order_from_event( $data ) {
  * @return WC_Order|false
  */
 function rpsfw_stripe_resolve_order_from_event( $data ) {
-    // 1. Order id stamped in the object's own metadata (order-pay intents, and
+    // 1. Order id stamped in the object's own metadata (checkout intents, and
     // any object we stamped directly).
-    foreach ( array( 'rpsfw_order_id', 'order_id' ) as $meta_order_key ) {
-        if ( ! empty( $data['metadata'][ $meta_order_key ] ) ) {
-            $order = wc_get_order( absint( $data['metadata'][ $meta_order_key ] ) );
-            if ( $order ) {
-                return $order;
-            }
-        }
+    $order = rpsfw_stripe_find_order_by_metadata( isset( $data['metadata'] ) ? $data['metadata'] : array() );
+    if ( $order ) {
+        return $order;
     }
 
     // Resolve the PaymentIntent id. On payment_intent.* events the event
@@ -442,6 +456,24 @@ function rpsfw_stripe_resolve_order_from_event( $data ) {
 }
 
 /**
+ * Find the WooCommerce order named in a Stripe object's metadata.
+ *
+ * @param array $metadata Metadata.
+ * @return WC_Order|false
+ */
+function rpsfw_stripe_find_order_by_metadata( $metadata ) {
+    foreach ( array( 'rpsfw_order_id', 'order_id' ) as $key ) {
+        $order = ! empty( $metadata[ $key ] ) ? wc_get_order( absint( $metadata[ $key ] ) ) : false;
+        // Two shops on one Stripe account can have orders with the same number.
+        if ( $order instanceof WC_Order
+            && ( empty( $metadata['rpsfw_order_key'] ) || $metadata['rpsfw_order_key'] === $order->get_order_key() ) ) {
+            return $order;
+        }
+    }
+    return false;
+}
+
+/**
  * Resolve a WooCommerce order by reading the order id we stamped into a
  * PaymentIntent's metadata. Used on charge.* events, where the charge does not
  * carry the PaymentIntent's metadata, so the PI must be retrieved.
@@ -461,19 +493,7 @@ function rpsfw_stripe_find_order_via_payment_intent_metadata( $payment_intent_id
         return false;
     }
 
-    $order_id = 0;
-    if ( ! empty( $pi->metadata['rpsfw_order_id'] ) ) {
-        $order_id = absint( $pi->metadata['rpsfw_order_id'] );
-    } elseif ( ! empty( $pi->metadata['order_id'] ) ) {
-        $order_id = absint( $pi->metadata['order_id'] );
-    }
-    if ( $order_id ) {
-        $order = wc_get_order( $order_id );
-        if ( $order ) {
-            return $order;
-        }
-    }
-    return false;
+    return rpsfw_stripe_find_order_by_metadata( isset( $pi->metadata ) ? $pi->metadata : array() );
 }
 
 /**
@@ -826,6 +846,28 @@ function rpsfw_stripe_handle_payment_intent_succeeded( $intent ) {
         return true;
     }
 
+    // A subscription's order is completed by the invoice and subscription
+    // events, which check the subscription itself. (A payment linked to the
+    // order is not an invoice's, but one made on the "pay for order" page.)
+    if ( $order->get_meta( '_rpsfw_stripe_subscription_id' ) && empty( $intent['metadata']['rpsfw_order_id'] ) ) {
+        return true;
+    }
+
+    // SECURITY: the checkout's checks again. Skipped when they already passed
+    // and the order only waited for this capture or bank debit: by now the
+    // merchant may have changed the order on purpose.
+    $accepted = $order->has_status( 'on-hold' ) && 'rpsfw_stripe' === $order->get_payment_method() && $order->get_transaction_id() === $intent['id'];
+    if ( ! $accepted ) {
+        $checked = RPSFW_Stripe_API::check_paid_intent( \Stripe\PaymentIntent::constructFrom( $intent ), $order, true );
+        if ( is_wp_error( $checked ) ) {
+            // Other Stripe plugins' payments arrive here too; only comment on ours.
+            if ( 'rpsfw_stripe' === $order->get_payment_method() ) {
+                RPSFW_Gateway_Stripe::note_refused_payment( $order, $intent['id'], $checked );
+            }
+            return true;
+        }
+    }
+
     RPSFW_Gateway_Stripe::log( 'Payment intent succeeded for order #' . $order->get_id() );
 
     // Detect a partial capture: the merchant captured less than the authorized
@@ -859,6 +901,7 @@ function rpsfw_stripe_handle_payment_intent_succeeded( $intent ) {
     }
 
     // Mark order as paid (uses the — possibly adjusted — order total).
+    $order->update_meta_data( '_rpsfw_stripe_payment_intent_id', $intent['id'] );
     $order->payment_complete( $intent['id'] );
 
     if ( ! $is_partial ) {
@@ -1332,8 +1375,18 @@ function rpsfw_stripe_handle_review_closed( $review ) {
     
     // Get the pre-review status
     $pre_review_status = $order->get_meta( '_rpsfw_stripe_pre_review_status' );
-    
-    if ( ! empty( $pre_review_status ) ) {
+
+    if ( in_array( $reason, array( 'refunded', 'refunded_as_fraud', 'disputed', 'canceled', 'payment_never_settled' ), true ) ) {
+        // The payment is gone, so the order must not go back to processing.
+        $order->add_order_note(
+            sprintf(
+                /* translators: %1$s: review reason, %2$s: Stripe review ID. */
+                __( 'Review closed. Reason: %1$s (Review ID: %2$s)', 'restore-paypal-standard-for-woocommerce' ),
+                $reason,
+                $review['id']
+            )
+        );
+    } elseif ( ! empty( $pre_review_status ) ) {
         $order->update_status(
             $pre_review_status,
             sprintf(

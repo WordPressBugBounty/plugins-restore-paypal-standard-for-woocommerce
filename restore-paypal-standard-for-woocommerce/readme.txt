@@ -5,7 +5,7 @@ Tags: woocommerce, paypal, stripe, payment gateway, subscriptions
 Requires at least: 5.6
 Tested up to: 7.1
 Requires PHP: 5.6
-Stable tag: 4.1.2
+Stable tag: 4.1.3
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -138,6 +138,11 @@ We're here to help! Please create a support post in the [support forum](https://
 8. PayPal Pay Later Settings Page
 
 == Changelog ==
+
+= 4.1.3 =
+* Fix - Security fixes related to Stripe and PayPal payments
+* Fix - Stripe: the "pay for order" page now charges the order total
+* Change - PayPal Commerce: orders with a pending PayPal payment, such as an eCheck, stay on hold until it clears
 
 = 4.1.2 =
 * Fix - PayPal webhook fix: stores now get PayPal notices for new subscriptions, renewals, refunds and disputes right away

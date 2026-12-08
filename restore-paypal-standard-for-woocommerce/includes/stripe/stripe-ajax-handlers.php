@@ -32,7 +32,14 @@ function rpsfw_stripe_ajax_create_payment_intent() {
         if ( ! current_user_can( 'pay_for_order', $order_id ) && $order->get_customer_id() !== get_current_user_id() ) {
             wp_send_json_error( array( 'message' => __( 'You do not have permission to pay for this order.', 'restore-paypal-standard-for-woocommerce' ) ) );
         }
-        
+
+        // A new subscription needs a Stripe subscription, which only the
+        // checkout can make. Stop before the card is charged.
+        if ( ( function_exists( 'wcs_order_contains_subscription' ) && wcs_order_contains_subscription( $order ) )
+            || ( rpsfw_native_subscriptions_active() && RPSFW_Subscriptions_Cart::order_contains_subscription( $order ) && ! rpsfw_order_is_subscription_renewal( $order ) ) ) {
+            wp_send_json_error( array( 'message' => __( 'A subscription cannot be paid from this page. Please add it to your cart and check out again.', 'restore-paypal-standard-for-woocommerce' ) ) );
+        }
+
         $amount = $order->get_total();
         $currency = $order->get_currency();
         
@@ -79,6 +86,13 @@ function rpsfw_stripe_ajax_create_payment_intent() {
             ( $order_id && $order ) ? $order : null
         )
     );
+
+    // Made for this order, so it can't pay for another one. (An intent for the
+    // cart is linked to its order when the checkout is submitted.)
+    if ( $order_id ) {
+        $metadata['rpsfw_order_id']  = (string) $order_id;
+        $metadata['rpsfw_order_key'] = $order->get_order_key();
+    }
 
     if ( ! empty( $metadata['coupon_codes'] ) ) {
         RPSFW_Gateway_Stripe::log( 'Creating payment intent with coupons: ' . $metadata['coupon_codes'] );

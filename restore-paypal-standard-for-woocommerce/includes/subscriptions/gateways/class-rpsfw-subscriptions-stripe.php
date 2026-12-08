@@ -173,8 +173,10 @@ class RPSFW_Subscriptions_Stripe {
 						: '';
 					$existing_cus = is_object( $existing->customer ) ? $existing->customer->id : (string) $existing->customer;
 
-					// Never reuse one an earlier order already paid with.
+					// Never reuse one an earlier order already paid with, or one the
+					// checkout would refuse (made before 4.1.3).
 					if ( in_array( $existing->status, array( 'incomplete', 'trialing' ), true ) && '' !== $existing_sig && $existing_sig === $signature_hash
+						&& RPSFW_Stripe_API::is_from_this_site( $existing )
 						&& ! rpsfw_subscription_used_by_other_order( $existing->id ) ) {
 						self::log( 'Reusing draft subscription ' . $candidate_sub . ' (cart unchanged).' );
 						if ( WC()->session ) {
@@ -450,6 +452,12 @@ class RPSFW_Subscriptions_Stripe {
 		}
 		if ( empty( $signature ) || empty( $signature['items'] ) ) {
 			throw new Exception( __( 'Could not derive subscription details from the cart.', 'restore-paypal-standard-for-woocommerce' ) );
+		}
+
+		// What gets charged below must be what this order costs (an order without
+		// its own snapshot falls back to the current cart, which can be another).
+		if ( ! RPSFW_Stripe_API::amount_matches_order( RPSFW_Stripe_API::get_stripe_amount( $signature['initial_total'], $signature['currency'] ), $signature['currency'], $order ) ) {
+			throw new Exception( __( 'Your cart changed. Please refresh the page and try again.', 'restore-paypal-standard-for-woocommerce' ) );
 		}
 
 		// Resolve the authenticated payment method from the SetupIntent.
@@ -816,13 +824,19 @@ class RPSFW_Subscriptions_Stripe {
 				);
 			}
 
+			// It must also renew the way the order says. Once that is checked and
+			// the subscription is on the order, it stays good.
+			if ( $order->get_meta( self::META_SUBSCRIPTION_ID ) !== $sub->id && ! self::subscription_fits_order( $sub, $order ) ) {
+				throw new Exception( __( 'This payment does not match your order. Please refresh the page and try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
+
 			$stripe_customer = ! empty( $sub->customer ) ? ( is_object( $sub->customer ) ? $sub->customer->id : (string) $sub->customer ) : $customer_id;
 
 			// Deferred confirmation (order-first flow): nothing charged yet.
 			// Stamp link meta, keep the order pending, and hand back the
 			// marker so the checkout JS confirms the PaymentIntent and then
 			// calls the finalize endpoint (which re-enters this method).
-			if ( 'incomplete' === $status ) {
+			if ( RPSFW_Stripe_API::subscription_awaits_first_payment( $sub ) ) {
 				// Nothing is charged yet. Only link a subscription made for this
 				// checkout (its first invoice bills this order's total): once
 				// linked, Stripe's webhook completes the order when it is paid.
@@ -848,16 +862,25 @@ class RPSFW_Subscriptions_Stripe {
 
 			// Paid (or trialing) — complete the order and create the record,
 			// provided the subscription was made for this checkout.
+			if ( ! RPSFW_Stripe_API::latest_invoice_is_paid( $sub ) ) {
+				throw new Exception( __( 'Your payment was not completed. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
+			if ( ! RPSFW_Stripe_API::subscription_has_card( $sub ) ) {
+				throw new Exception( __( 'Card was not authenticated. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
 			if ( ! RPSFW_Stripe_API::first_invoice_matches_order( $sub, $order ) ) {
 				throw new Exception( __( 'The payment amount did not match your order. Please contact us.', 'restore-paypal-standard-for-woocommerce' ) );
 			}
-
-			$payment_intent_id = ! empty( $_POST['rpsfw_stripe_payment_intent_id'] )
-				? sanitize_text_field( wp_unslash( $_POST['rpsfw_stripe_payment_intent_id'] ) )
-				: '';
+			if ( ! rpsfw_claim_payment( $sub->id, $order->get_id() ) ) {
+				throw new Exception( __( 'This payment was already used for another order. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
+			}
 			// phpcs:enable WordPress.Security.NonceVerification.Missing
 
-			$invoice_id = ( ! empty( $sub->latest_invoice ) && isset( $sub->latest_invoice->id ) ) ? $sub->latest_invoice->id : '';
+			// The PaymentIntent and charge as Stripe has them on the invoice, not
+			// as the browser sent them: refunds go to whatever is saved here.
+			$invoice_id        = ( ! empty( $sub->latest_invoice ) && isset( $sub->latest_invoice->id ) ) ? $sub->latest_invoice->id : '';
+			$refs              = RPSFW_Stripe_API::get_invoice_payment_refs( $invoice_id );
+			$payment_intent_id = $refs['payment_intent'];
 
 			$order->update_meta_data( self::META_SUBSCRIPTION_ID, $sub->id );
 			if ( $stripe_customer ) {
@@ -899,50 +922,24 @@ class RPSFW_Subscriptions_Stripe {
 
 			$record = self::create_record_for_order( $order, $sub, $stripe_customer );
 
-			// A free trial's Stripe subscription is made when the checkout page
-			// loads, and the checkout only rebuilds it when today's total
-			// changes. A coupon, or an address with different renewal shipping
-			// or tax, doesn't change a $0 trial's total, so make sure Stripe
-			// bills what the customer actually bought.
-			if ( $record instanceof RPSFW_Subscription ) {
-				$billed = isset( $sub->items->data[0]->price->unit_amount ) ? (int) $sub->items->data[0]->price->unit_amount : 0;
-				if ( RPSFW_Stripe_API::get_stripe_amount( $record->get_recurring_amount(), $record->get_currency() ) !== $billed ) {
-					$moved = self::remote_set_recurring_amount( $record, $record->get_recurring_amount() );
-					if ( is_wp_error( $moved ) ) {
-						$order->add_order_note(
-							sprintf(
-								/* translators: 1: recurring amount, 2: error message */
-								__( 'Warning: the Stripe subscription could not be set to bill %1$s: %2$s. Change its price in your Stripe dashboard.', 'restore-paypal-standard-for-woocommerce' ),
-								wp_strip_all_tags( wc_price( $record->get_recurring_amount(), array( 'currency' => $record->get_currency() ) ) ),
-								$moved->get_error_message()
-							)
-						);
-					}
-				}
-				// After the price is final: hand Stripe the rest of the plan.
-				self::schedule_billing_plan( $record );
-			}
+			self::correct_recurring_price( $record, $sub, $order );
+			// After the price is final: hand Stripe the rest of the plan.
+			self::schedule_billing_plan( $record );
 
 			// Record the first invoice's charge/PaymentIntent on the order
 			// AND the subscription record so the admin refund panel (and
 			// Stripe-side refund webhooks) resolve without live lookups.
 			if ( $invoice_id ) {
-				$refs = RPSFW_Stripe_API::get_invoice_payment_refs( $invoice_id );
 				if ( ! empty( $refs['charge'] ) ) {
 					$order->update_meta_data( self::META_CHARGE_ID, $refs['charge'] );
 					if ( $record instanceof RPSFW_Subscription ) {
 						update_post_meta( $record->get_id(), self::META_CHARGE_ID, $refs['charge'] );
 					}
 				}
-				if ( ! empty( $refs['payment_intent'] ) ) {
-					if ( ! $order->get_meta( self::META_PAYMENT_INTENT ) ) {
-						$order->update_meta_data( self::META_PAYMENT_INTENT, $refs['payment_intent'] );
-					}
-					if ( $record instanceof RPSFW_Subscription ) {
-						update_post_meta( $record->get_id(), self::META_PAYMENT_INTENT, $refs['payment_intent'] );
-					}
+				if ( ! empty( $refs['payment_intent'] ) && $record instanceof RPSFW_Subscription ) {
+					update_post_meta( $record->get_id(), self::META_PAYMENT_INTENT, $refs['payment_intent'] );
 				}
-				if ( ! empty( $refs['charge'] ) || ! empty( $refs['payment_intent'] ) ) {
+				if ( ! empty( $refs['charge'] ) ) {
 					$order->save();
 				}
 			}
@@ -962,6 +959,56 @@ class RPSFW_Subscriptions_Stripe {
 			wc_add_notice( $e->getMessage(), 'error' );
 			return array( 'result' => 'failure' );
 		}
+	}
+
+	/**
+	 * Make Stripe bill what the customer actually bought.
+	 *
+	 * A free trial's Stripe subscription is made when the checkout page loads,
+	 * and the checkout only rebuilds it when today's total changes. A coupon,
+	 * or an address with different renewal shipping or tax, doesn't change a
+	 * $0 trial's total.
+	 *
+	 * @param RPSFW_Subscription|null $record Subscription record.
+	 * @param \Stripe\Subscription    $sub    Stripe subscription.
+	 * @param WC_Order                $order  Order, for a note when it fails.
+	 */
+	private static function correct_recurring_price( $record, $sub, $order ) {
+		$billed = isset( $sub->items->data[0]->price->unit_amount ) ? (int) $sub->items->data[0]->price->unit_amount : 0;
+		if ( ! $record instanceof RPSFW_Subscription
+			|| RPSFW_Stripe_API::get_stripe_amount( $record->get_recurring_amount(), $record->get_currency() ) === $billed ) {
+			return;
+		}
+
+		$moved = self::remote_set_recurring_amount( $record, $record->get_recurring_amount() );
+		if ( is_wp_error( $moved ) ) {
+			$order->add_order_note(
+				sprintf(
+					/* translators: 1: recurring amount, 2: error message */
+					__( 'Warning: the Stripe subscription could not be set to bill %1$s: %2$s. Change its price in your Stripe dashboard.', 'restore-paypal-standard-for-woocommerce' ),
+					wp_strip_all_tags( wc_price( $record->get_recurring_amount(), array( 'currency' => $record->get_currency() ) ) ),
+					$moved->get_error_message()
+				)
+			);
+		}
+	}
+
+	/**
+	 * Whether a Stripe subscription has the billing schedule of the
+	 * subscription in an order. Its renewal price is put right after checkout
+	 * when it differs; the schedule can't be.
+	 *
+	 * @param \Stripe\Subscription $sub   Subscription.
+	 * @param WC_Order             $order Order.
+	 * @return bool
+	 */
+	private static function subscription_fits_order( $sub, $order ) {
+		// From the order itself, never from whatever is in the cart now.
+		$signature = $order->get_meta( RPSFW_Subscriptions_Cart::ORDER_SIGNATURE_META );
+		if ( ! is_array( $signature ) || empty( $signature['period'] ) ) {
+			$signature = RPSFW_Subscriptions_Manager::build_signature_from_order( $order );
+		}
+		return $signature && RPSFW_Stripe_API::subscription_has_schedule( $sub, $signature['period'], $signature['interval'], $signature['trial_days'] );
 	}
 
 	/**
@@ -1351,7 +1398,7 @@ class RPSFW_Subscriptions_Stripe {
 		}
 
 		$sub = RPSFW_Stripe_API::retrieve_subscription( $stripe_sub_id, array( 'expand' => array( 'latest_invoice' ) ) );
-		if ( is_wp_error( $sub ) || ! in_array( $sub->status, array( 'active', 'trialing', 'past_due' ), true ) ) {
+		if ( is_wp_error( $sub ) || ! in_array( $sub->status, array( 'active', 'trialing', 'past_due' ), true ) || ! RPSFW_Stripe_API::latest_invoice_is_paid( $sub ) ) {
 			return;
 		}
 
@@ -1385,6 +1432,10 @@ class RPSFW_Subscriptions_Stripe {
 			return;
 		}
 
+		if ( ! rpsfw_claim_payment( $stripe_sub_id, $order->get_id() ) ) {
+			return;
+		}
+
 		self::log( 'Reconciling pending parent order #' . $order->get_id() . ' for ' . $stripe_sub_id . ' via webhook.' );
 
 		// The query above ran before the retrieve_subscription() round trip, and
@@ -1401,7 +1452,11 @@ class RPSFW_Subscriptions_Stripe {
 		}
 
 		$stripe_customer = ! empty( $sub->customer ) ? ( is_object( $sub->customer ) ? $sub->customer->id : (string) $sub->customer ) : '';
-		self::schedule_billing_plan( self::create_record_for_order( $order, $sub, $stripe_customer ) );
+		$record          = self::create_record_for_order( $order, $sub, $stripe_customer );
+		if ( ! $is_multi ) {
+			self::correct_recurring_price( $record, $sub, $order );
+		}
+		self::schedule_billing_plan( $record );
 	}
 
 	/**

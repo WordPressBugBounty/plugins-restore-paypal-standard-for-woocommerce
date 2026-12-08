@@ -118,8 +118,8 @@ final class RPSFW_Gateway_Stripe_Blocks_Support extends AbstractPaymentMethodTyp
             'accountId'       => $account_id,
             'ajaxUrl'         => admin_url( 'admin-ajax.php' ),
             'createIntentNonce' => wp_create_nonce( 'rpsfw-stripe-create-intent' ),
-            // Deferred (order-first) flow: finalize an order after the customer
-            // confirms the payment once the block has created the order.
+            // For cached scripts from before 4.1.3. The finalize nonce now comes
+            // with the checkout response.
             'finalizeNonce'   => wp_create_nonce( 'rpsfw-stripe-finalize-order' ),
             // Subscription support for block checkout. When the cart contains a
             // subscription, the block JS must call the dedicated

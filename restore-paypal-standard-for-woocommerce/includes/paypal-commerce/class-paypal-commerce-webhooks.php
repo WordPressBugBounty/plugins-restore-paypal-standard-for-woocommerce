@@ -504,6 +504,15 @@ class WC_PayPal_Commerce_Webhooks {
             return;
         }
 
+        // SECURITY: the capture must be what the order costs. Not asked when the
+        // merchant captures an authorization: its amount was checked at
+        // checkout, and the merchant decides how much of it to take.
+        $authorized = $order->has_status( 'on-hold' ) && $order->get_meta( '_paypal_authorization_id' );
+        if ( ! $authorized && ! $this->capture_matches_order( $resource, $order ) ) {
+            $this->note_refused_capture( $order, $capture_id );
+            return;
+        }
+
         // Complete the payment
         $order->payment_complete( $capture_id );
         $order->add_order_note( __( 'Payment confirmed via PayPal webhook.', 'restore-paypal-standard-for-woocommerce' ) );
@@ -511,6 +520,36 @@ class WC_PayPal_Commerce_Webhooks {
         WC_Gateway_PayPal_Commerce::log( 'Order completed via webhook: ' . $order->get_id() );
     }
 
+
+    /**
+     * Whether a capture reported by PayPal is for what an order costs.
+     *
+     * @param array    $capture Capture resource.
+     * @param WC_Order $order   Order.
+     * @return bool
+     */
+    private function capture_matches_order( $capture, $order ) {
+        return isset( $capture['amount']['value'], $capture['amount']['currency_code'] )
+            && rpsfw_amount_matches_order( $capture['amount']['value'], $capture['amount']['currency_code'], $order );
+    }
+
+    /**
+     * Log a capture that was refused for an order, and tell the merchant.
+     *
+     * @param WC_Order $order      Order that was not marked paid.
+     * @param string   $capture_id PayPal capture id.
+     */
+    private function note_refused_capture( $order, $capture_id ) {
+        WC_Gateway_PayPal_Commerce::log( 'SECURITY: PayPal capture ' . $capture_id . ' refused for order #' . $order->get_id(), 'error' );
+        rpsfw_note_unmatched_payment(
+            $order,
+            sprintf(
+                /* translators: %s: PayPal capture ID. */
+                __( 'Not marked paid: PayPal payment %s is for another amount or another order. Check the payment in PayPal before completing this order.', 'restore-paypal-standard-for-woocommerce' ),
+                $capture_id
+            )
+        );
+    }
 
     /**
      * Handle PAYMENT.CAPTURE.REFUNDED event.
@@ -834,21 +873,24 @@ class WC_PayPal_Commerce_Webhooks {
         // captured. These orders must stay on-hold until the merchant captures
         // them (via the order action or the PayPal dashboard, which then fires
         // PAYMENT.CAPTURE.COMPLETED). Detect this by the absence of a capture
-        // in the resource on an order that carries an authorization id, and
-        // leave it on-hold.
-        $has_capture = ! empty( $resource['purchase_units'][0]['payments']['captures'][0]['id'] );
-        if ( ! $has_capture && $order->get_meta( '_paypal_authorization_id' ) ) {
-            WC_Gateway_PayPal_Commerce::log( 'ORDER.COMPLETED for an authorized (not captured) order; leaving on-hold for manual capture: ' . $order->get_id() );
+        // in the resource. A capture can also still be pending (an eCheck, for
+        // example); PAYMENT.CAPTURE.COMPLETED follows when it clears.
+        $capture = isset( $resource['purchase_units'][0]['payments']['captures'][0] ) ? $resource['purchase_units'][0]['payments']['captures'][0] : array();
+        if ( empty( $capture['id'] ) || ( isset( $capture['status'] ) && 'COMPLETED' !== $capture['status'] ) ) {
+            WC_Gateway_PayPal_Commerce::log( 'ORDER.COMPLETED without a completed capture; leaving the order as it is: ' . $order->get_id() );
             return;
         }
 
-        // Get capture ID from the resource
-        $capture_id = '';
-        if ( isset( $resource['purchase_units'][0]['payments']['captures'][0]['id'] ) ) {
-            $capture_id = $resource['purchase_units'][0]['payments']['captures'][0]['id'];
+        // SECURITY: the checkout's checks again.
+        if ( ! $this->capture_matches_order( $capture, $order )
+            || rpsfw_payment_used_by_other_order( $paypal_order_id, $order->get_id(), array( '_paypal_order_id' ) )
+            || ! rpsfw_claim_payment( $paypal_order_id, $order->get_id() ) ) {
+            $this->note_refused_capture( $order, $capture['id'] );
+            return;
         }
 
-        $order->payment_complete( $capture_id ?: $paypal_order_id );
+        $order->update_meta_data( '_paypal_capture_id', $capture['id'] );
+        $order->payment_complete( $capture['id'] );
         $order->add_order_note( __( 'Payment confirmed via PayPal webhook (ORDER.COMPLETED).', 'restore-paypal-standard-for-woocommerce' ) );
         
         WC_Gateway_PayPal_Commerce::log( 'Order completed via webhook: ' . $order->get_id() );

@@ -251,6 +251,7 @@ class RPSFW_Subscriptions_PayPal_Commerce {
 				throw new Exception( __( 'PayPal did not return an approval URL.', 'restore-paypal-standard-for-woocommerce' ) );
 			}
 
+			rpsfw_register_payment( $response['subscription_id'] );
 			WC()->session->set( 'rpsfw_ppcp_pending_subscription_id', $response['subscription_id'] );
 			WC()->session->set( 'rpsfw_ppcp_pending_plan_id', $plan['plan_id'] );
 			WC()->session->set( 'rpsfw_ppcp_pending_product_id', $plan['product_id'] );
@@ -792,6 +793,16 @@ class RPSFW_Subscriptions_PayPal_Commerce {
 				'error'
 			);
 			throw new Exception( esc_html__( 'Your PayPal approval does not match this order. Please click the PayPal button and approve again.', 'restore-paypal-standard-for-woocommerce' ) );
+		}
+
+		// Only a subscription this store created: one a buyer makes in their own
+		// browser can be on our plan and still bill other prices. It was noted
+		// when it was created, or is in this visitor's session (before 4.1.3).
+		if ( WC()->session && WC()->session->get( 'rpsfw_ppcp_pending_subscription_id' ) === $subscription_id ) {
+			rpsfw_register_payment( $subscription_id );
+		}
+		if ( ! rpsfw_claim_payment( $subscription_id, $order->get_id(), true ) ) {
+			throw new Exception( esc_html__( 'This payment was already used for another order. Please try again.', 'restore-paypal-standard-for-woocommerce' ) );
 		}
 
 		$plan_id    = isset( $details['plan_id'] ) ? $details['plan_id'] : ( WC()->session ? WC()->session->get( 'rpsfw_ppcp_pending_plan_id' ) : '' );

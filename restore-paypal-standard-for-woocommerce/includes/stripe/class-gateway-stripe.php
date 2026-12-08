@@ -337,7 +337,10 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
         // buttons).
         //
         // DISABLED FOR THIS RELEASE — Apple Pay / Google Pay are not shipping
-        // yet, so the express container is never rendered. To re-enable, remove
+        // yet, so the express container is never rendered. The wallet buttons
+        // charge the shopper before an order exists, and such a payment is
+        // refused (RPSFW_Stripe_API::check_paid_intent()). Before re-enabling,
+        // make them place the order first, like the card form. Then remove
         // the `false &&` guard below (the original conditions are preserved):
         //  - skip for subscription carts (wallet express is one-off only), and
         //  - skip when the cart needs shipping (wallet-selected shipping can
@@ -664,12 +667,17 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
                 'create_intent_nonce' => wp_create_nonce( 'rpsfw-stripe-create-intent' ),
                 'create_subscription_nonce' => wp_create_nonce( 'rpsfw-stripe-create-subscription' ),
                 'create_setup_intent_nonce' => wp_create_nonce( 'rpsfw-stripe-create-setup-intent' ),
-                // Deferred (order-first) checkout flow: finalize endpoint nonce
-                // and WooCommerce's own AJAX checkout URL so the front end can
-                // create + validate the order BEFORE confirming payment.
+                // Deferred (order-first) checkout flow: WooCommerce's own AJAX
+                // checkout URL so the front end can create + validate the order
+                // BEFORE confirming payment. The finalize nonce now comes with
+                // the checkout response; this one is for cached older scripts.
                 'finalize_nonce' => wp_create_nonce( 'rpsfw-stripe-finalize-order' ),
                 'checkout_url' => class_exists( 'WC_AJAX' ) ? WC_AJAX::get_endpoint( 'checkout' ) : add_query_arg( 'wc-ajax', 'checkout', home_url( '/' ) ),
                 'is_subscription' => $is_subscription,
+                // The order on a "pay for order" page. The script can't read it
+                // from the address when permalinks are on, and the payment has
+                // to be made for that order.
+                'order_id' => is_wc_endpoint_url( 'order-pay' ) ? absint( get_query_var( 'order-pay' ) ) : 0,
                 // Deferred mount params { mode, amount, currency } for
                 // subscription carts (null otherwise). See get_deferred_mount_params().
                 'deferred_mount' => $deferred_mount,
@@ -731,6 +739,9 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
         // e.g. the change-payment-method page that has no PaymentIntent.
         $override = apply_filters( 'rpsfw_stripe_process_payment_override', null, $order_id, $order );
         if ( is_array( $override ) ) {
+            if ( ! empty( $override['rpsfw_stripe_confirm'] ) ) {
+                $override['rpsfw_stripe_finalize_nonce'] = self::get_finalize_nonce( $order );
+            }
             return $override;
         }
 
@@ -758,27 +769,36 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
             return array( 'result' => 'fail' );
         }
 
-        // SECURITY: the PaymentIntent amount is locked in when the intent is
-        // created on the checkout page. If the cart changed afterwards (e.g.
-        // a coupon applied or removed, or a stale intent from a prior page
-        // load) the intent amount can diverge from the order total. Reject a
-        // mismatch so the customer is never under- or over-charged relative
-        // to the WooCommerce order. Allow a 1-cent tolerance for rounding.
-        $expected_cents = RPSFW_Stripe_API::get_stripe_amount( $order->get_total(), $order->get_currency() );
-        $intent_cents   = isset( $intent->amount ) ? (int) $intent->amount : 0;
-        if ( abs( $intent_cents - $expected_cents ) > 1 ) {
+        // SECURITY: the browser tells us which payment this is, so one that is
+        // already paid must be this order's own: linked to it before it was paid.
+        $unpaid = RPSFW_Stripe_API::intent_is_unpaid( $intent );
+        if ( ! $unpaid ) {
+            $checked = RPSFW_Stripe_API::check_paid_intent( $intent, $order );
+            if ( is_wp_error( $checked ) ) {
+                self::note_refused_payment( $order, $intent->id, $checked );
+                wc_add_notice( $checked->get_error_message(), 'error' );
+                return array( 'result' => 'failure' );
+            }
+        } elseif ( ! RPSFW_Stripe_API::amount_matches_order( $intent->amount, $intent->currency, $order ) ) {
+            // SECURITY: the PaymentIntent amount is locked in when the intent is
+            // created on the checkout page. If the cart changed afterwards (e.g.
+            // a coupon applied or removed, or a stale intent from a prior page
+            // load) the intent amount can diverge from the order total. Reject a
+            // mismatch so the customer is never under- or over-charged relative
+            // to the WooCommerce order.
             self::log( sprintf(
-                'SECURITY: Stripe amount mismatch for order #%d. Intent: %d, expected: %d (%s). Likely a coupon/cart change after the payment form loaded.',
+                'SECURITY: Stripe amount mismatch for order #%d. Intent: %d %s, order: %s %s. Likely a coupon/cart change after the payment form loaded.',
                 $order_id,
-                $intent_cents,
-                $expected_cents,
+                $intent->amount,
+                $intent->currency,
+                $order->get_total(),
                 $order->get_currency()
             ), 'error' );
             wc_add_notice(
                 __( 'Your cart total changed. Please review the payment form and try again.', 'restore-paypal-standard-for-woocommerce' ),
                 'error'
             );
-            return array( 'result' => 'fail' );
+            return array( 'result' => 'failure' );
         }
 
         // Deferred confirmation (order-first flow). The order has now been
@@ -790,18 +810,26 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
         // This is what prevents a charge before checkout validation (e.g. an
         // "email already registered" failure) — the charge only happens after
         // the order exists.
-        if ( in_array( $intent->status, array( 'requires_payment_method', 'requires_confirmation', 'requires_action' ), true ) ) {
+        if ( $unpaid ) {
+            // SECURITY: from here on this payment can only complete this order.
+            $linked = RPSFW_Stripe_API::link_intent_to_order( $intent, $order );
+            if ( is_wp_error( $linked ) ) {
+                wc_add_notice( $linked->get_error_message(), 'error' );
+                return array( 'result' => 'failure' );
+            }
+
             $order->set_transaction_id( $intent->id );
             $order->update_meta_data( '_rpsfw_stripe_payment_intent_id', $intent->id );
             $order->update_status( 'pending', __( 'Awaiting Stripe payment confirmation.', 'restore-paypal-standard-for-woocommerce' ) );
             $order->save();
 
             return array(
-                'result'                 => 'success',
-                'rpsfw_stripe_confirm'   => 'payment',
-                'rpsfw_stripe_order_id'  => $order->get_id(),
-                'rpsfw_stripe_order_key' => $order->get_order_key(),
-                'redirect'               => $this->get_return_url( $order ),
+                'result'                      => 'success',
+                'rpsfw_stripe_confirm'        => 'payment',
+                'rpsfw_stripe_order_id'       => $order->get_id(),
+                'rpsfw_stripe_order_key'      => $order->get_order_key(),
+                'rpsfw_stripe_finalize_nonce' => self::get_finalize_nonce( $order ),
+                'redirect'                    => $this->get_return_url( $order ),
             );
         }
 
@@ -834,16 +862,50 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
                 'result'   => 'success',
                 'redirect' => $this->get_return_url( $order ),
             );
-        } elseif ( $intent->status === 'requires_action' || $intent->status === 'requires_confirmation' ) {
-            // 3D Secure or additional authentication required
-            wc_add_notice( __( 'Payment requires additional authentication. Please try again.', 'restore-paypal-standard-for-woocommerce' ), 'error' );
-            return array( 'result' => 'fail' );
         } else {
             // Payment failed or in unexpected state
             self::log( 'Payment intent in unexpected state: ' . $intent->status, 'error' );
             wc_add_notice( __( 'Payment failed. Please try again.', 'restore-paypal-standard-for-woocommerce' ), 'error' );
             return array( 'result' => 'fail' );
         }
+    }
+
+    /**
+     * Nonce for finishing one order, handed out with the checkout response.
+     *
+     * A WordPress nonce belongs to the visitor's login, which changes halfway
+     * through a checkout that creates an account. It would then fail after the
+     * card was charged and leave a paid order waiting. This one belongs to the
+     * order instead.
+     *
+     * @param WC_Order $order Order.
+     * @return string
+     */
+    public static function get_finalize_nonce( $order ) {
+        return wp_hash( 'rpsfw-stripe-finalize-order|' . $order->get_id() . '|' . $order->get_order_key(), 'nonce' );
+    }
+
+    /**
+     * Log a payment that was refused for an order, and tell the merchant: if
+     * it was an honest shopper, they were charged.
+     *
+     * @param WC_Order $order     Order that was not marked paid.
+     * @param string   $intent_id PaymentIntent id.
+     * @param WP_Error $reason    Why.
+     */
+    public static function note_refused_payment( $order, $intent_id, $reason ) {
+        self::log( 'SECURITY: PaymentIntent ' . $intent_id . ' refused for order #' . $order->get_id() . ': ' . $reason->get_error_code(), 'error' );
+        $messages = array(
+            /* translators: %s: Stripe payment intent ID. */
+            'rpsfw_stripe_amount'   => __( 'Not marked paid: the amount or currency of Stripe payment %s does not match this order. Check the payment in Stripe before completing this order.', 'restore-paypal-standard-for-woocommerce' ),
+            /* translators: %s: Stripe payment intent ID. */
+            'rpsfw_stripe_refunded' => __( 'Not marked paid: Stripe payment %s was refunded or disputed.', 'restore-paypal-standard-for-woocommerce' ),
+        );
+        $message  = isset( $messages[ $reason->get_error_code() ] )
+            ? $messages[ $reason->get_error_code() ]
+            /* translators: %s: Stripe payment intent ID. */
+            : __( 'Not marked paid: Stripe payment %s does not belong to this order.', 'restore-paypal-standard-for-woocommerce' );
+        rpsfw_note_unmatched_payment( $order, sprintf( $message, $intent_id ) );
     }
 
     /**
@@ -859,26 +921,17 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
      * @return void Sends a JSON response.
      */
     public function ajax_finalize_order() {
-        // CSRF nonce is BEST-EFFORT here. The block's finalize nonce is minted
-        // when the checkout page renders and can be stale by submit time (the
-        // guest session is reassigned during Store API checkout, or the page
-        // was cached), which makes check_ajax_referer() reject with a 403 and
-        // strand an order that Stripe has already charged. Authorization for
-        // this endpoint is instead carried by the order_key verified below — an
-        // unguessable per-order secret sent explicitly (not a cookie, so not a
-        // CSRF vector) — combined with independent verification that the
-        // PaymentIntent/subscription actually reached a paid state on Stripe.
-        // So a missing/stale nonce is logged but must not block completion.
-        $nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
-        if ( ! wp_verify_nonce( $nonce, 'rpsfw-stripe-finalize-order' ) ) {
-            self::log( 'Stripe finalize: nonce stale/missing; authorizing via order key + Stripe payment state.', 'warning' );
-        }
-
+        $nonce     = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
         $order_id  = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
         $order_key = isset( $_POST['order_key'] ) ? sanitize_text_field( wp_unslash( $_POST['order_key'] ) ) : '';
         $order     = $order_id ? wc_get_order( $order_id ) : false;
 
-        if ( ! $order || ! hash_equals( (string) $order->get_order_key(), (string) $order_key ) ) {
+        // The nonce comes with the checkout response (see get_finalize_nonce()).
+        // The page's own WordPress nonce is accepted too, for checkout pages
+        // that still run the script from before 4.1.3.
+        if ( ! $order instanceof WC_Order
+            || ! hash_equals( (string) $order->get_order_key(), (string) $order_key )
+            || ( ! hash_equals( self::get_finalize_nonce( $order ), $nonce ) && ! wp_verify_nonce( $nonce, 'rpsfw-stripe-finalize-order' ) ) ) {
             wp_send_json_error( array( 'message' => __( 'We could not verify your order. Please contact us before trying again.', 'restore-paypal-standard-for-woocommerce' ) ) );
         }
 
@@ -900,10 +953,9 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
         }
 
         // One-off order: verify the PaymentIntent completed, then mark paid.
+        // Only the intent process_payment() saved on the order counts, never
+        // one sent with this request.
         $intent_id = $order->get_meta( '_rpsfw_stripe_payment_intent_id' );
-        if ( empty( $intent_id ) && ! empty( $_POST['payment_intent_id'] ) ) {
-            $intent_id = sanitize_text_field( wp_unslash( $_POST['payment_intent_id'] ) );
-        }
         if ( empty( $intent_id ) ) {
             wp_send_json_error( array( 'message' => __( 'Missing payment reference. Please try again.', 'restore-paypal-standard-for-woocommerce' ) ) );
         }
@@ -913,12 +965,14 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
             wp_send_json_error( array( 'message' => $intent->get_error_message() ) );
         }
 
-        // Defense in depth: re-check the charged amount against the order total.
-        $expected_cents = RPSFW_Stripe_API::get_stripe_amount( $order->get_total(), $order->get_currency() );
-        $intent_cents   = isset( $intent->amount ) ? (int) $intent->amount : 0;
-        if ( abs( $intent_cents - $expected_cents ) > 1 ) {
-            self::log( sprintf( 'SECURITY: finalize amount mismatch for order #%d. Intent: %d, expected: %d.', $order->get_id(), $intent_cents, $expected_cents ), 'error' );
-            wp_send_json_error( array( 'message' => __( 'The payment amount did not match your order. Please contact us.', 'restore-paypal-standard-for-woocommerce' ) ) );
+        if ( RPSFW_Stripe_API::intent_is_unpaid( $intent ) ) {
+            wp_send_json_error( array( 'message' => __( 'Your payment was not completed. Please try again.', 'restore-paypal-standard-for-woocommerce' ) ) );
+        }
+
+        $checked = RPSFW_Stripe_API::check_paid_intent( $intent, $order );
+        if ( is_wp_error( $checked ) ) {
+            self::note_refused_payment( $order, $intent->id, $checked );
+            wp_send_json_error( array( 'message' => $checked->get_error_message() ) );
         }
 
         if ( 'succeeded' === $intent->status ) {
@@ -1622,6 +1676,8 @@ class RPSFW_Gateway_Stripe extends WC_Payment_Gateway {
             if ( empty( self::$log ) ) {
                 self::$log = wc_get_logger();
             }
+            // Keep the key that signs our webhook notices out of the log.
+            $message = preg_replace( '/("rpsfw_shared_secret":")[^"]+/', '$1(hidden)', $message );
             self::$log->log( $level, $message, array( 'source' => 'rpsfw-stripe' ) );
         }
     }

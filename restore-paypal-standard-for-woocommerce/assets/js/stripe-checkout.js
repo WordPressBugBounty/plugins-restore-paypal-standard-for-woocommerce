@@ -120,7 +120,7 @@
             if (!isCreatingIntent) {
                 if (isChangePaymentMethod()) {
                     createSetupIntentForChangePM();
-                } else if (isSubscriptionCart()) {
+                } else if (isSubscriptionCart() && !getOrderId()) {
                     createSubscription();
                 } else {
                     createPaymentIntent();
@@ -609,6 +609,12 @@
      * Get order ID from checkout form or pay for order page
      */
     function getOrderId() {
+        // Pay for order page: the server tells us which order it is.
+        var payOrderId = parseInt(rpsfwStripeParams.order_id, 10);
+        if (payOrderId) {
+            return payOrderId;
+        }
+
         // Check if we're on pay for order page
         var urlParams = new URLSearchParams(window.location.search);
         var orderId = urlParams.get('order-pay');
@@ -829,7 +835,7 @@
             }
 
             paymentConfirmed = true;
-            finalizeOrder(result.rpsfw_stripe_order_id, result.rpsfw_stripe_order_key, pi.id, result.redirect);
+            finalizeOrder(result.rpsfw_stripe_order_id, result.rpsfw_stripe_order_key, pi.id, result.rpsfw_stripe_finalize_nonce);
         });
     }
 
@@ -843,16 +849,15 @@
      * Stripe subscription's first invoice is still unpaid/incomplete — in that
      * case we must NOT send the customer to "order received", or they see a
      * confirmation for a payment that never completed. Surface an error and let
-     * them retry instead. (The unused fallbackRedirect argument is kept for
-     * call-site compatibility.)
+     * them retry instead.
      */
-    function finalizeOrder(orderId, orderKey, intentId, fallbackRedirect) { // eslint-disable-line no-unused-vars
+    function finalizeOrder(orderId, orderKey, intentId, nonce) {
         $.ajax({
             type: 'POST',
             url: rpsfwStripeParams.ajax_url,
             data: {
                 action: 'rpsfw_stripe_finalize_order',
-                nonce: rpsfwStripeParams.finalize_nonce,
+                nonce: nonce,
                 order_id: orderId,
                 order_key: orderKey,
                 payment_intent_id: intentId || '',
