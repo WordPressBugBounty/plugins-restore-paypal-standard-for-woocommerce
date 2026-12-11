@@ -132,7 +132,7 @@ function rpsfw_add_paypal_gateway( $gateways ) {
             require_once RPSFW_PLUGIN_DIR . 'includes/stripe/class-gateway-stripe.php';
             rpsfw_debug_log('rpsfw: Stripe gateway class loaded');
         } catch ( Exception $e ) {
-            rpsfw_debug_log('rpsfw: FATAL ERROR loading Stripe gateway: ' . $e->getMessage());
+            rpsfw_debug_log('rpsfw: FATAL ERROR loading Stripe gateway: ' . $e->getMessage(), 'error');
         }
     } else {
         rpsfw_debug_log('rpsfw: Stripe gateway class already exists');
@@ -298,46 +298,52 @@ function rpsfw_maybe_activation_redirect() {
 add_action( 'admin_init', 'rpsfw_maybe_activation_redirect' );
 
 /**
- * Add debug helper function
+ * Write a message to the plugin's debug log.
  *
- * @param string $message Message to log
+ * Routine messages are written only when "Enable debug logging" is turned on
+ * in the PayPal Standard settings. WP_DEBUG alone never writes them: they run
+ * on almost every request and would flood debug.log.
+ *
+ * Errors are rare and point to a real problem, so while the plugin's debug
+ * logging is off they still go to PHP's error_log when WP_DEBUG is on.
+ *
+ * @param string $message Message to log.
+ * @param string $level   Optional. 'debug' (default) or 'error'.
  */
-function rpsfw_debug_log($message) {
+function rpsfw_debug_log( $message, $level = 'debug' ) {
     global $rpsfw_debug_enabled;
-    
-    // Don't use WC logger before 'init' action to avoid triggering early translation loading
-    // This prevents the "_load_textdomain_just_in_time was called incorrectly" warning
+
+    $level = ( 'error' === $level ) ? 'error' : 'debug';
+
+    // Read the setting once per request. get_option() is safe before 'init'.
+    // Sandbox mode deliberately does not turn this log on.
+    if ( null === $rpsfw_debug_enabled ) {
+        $settings            = get_option( 'woocommerce_restore_paypal_standard_settings', array() );
+        $rpsfw_debug_enabled = is_array( $settings ) && isset( $settings['debug_enabled'] ) && 'yes' === $settings['debug_enabled'];
+    }
+
+    if ( ! $rpsfw_debug_enabled ) {
+        if ( 'error' === $level && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            error_log( 'rpsfw PayPal: ' . $message );
+        }
+        return;
+    }
+
+    // Don't use the WC logger before the 'init' action: it can load
+    // translations too early ("_load_textdomain_just_in_time was called
+    // incorrectly"). Before 'init', only log to error_log if WP_DEBUG is on.
     if ( ! did_action( 'init' ) ) {
-        // Before init, only log to error_log if WP_DEBUG is enabled
         if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             error_log( 'rpsfw PayPal: ' . $message );
         }
         return;
     }
-    
-    // Initialize debug status if not set
-    if ($rpsfw_debug_enabled === null) {
-        // Check settings
-        $settings = get_option('woocommerce_restore_paypal_standard_settings', array());
-        
-        // Enable debugging if debug_enabled is set to 'yes' - keep sandbox mode removed
-        $rpsfw_debug_enabled = isset($settings['debug_enabled']) ? ($settings['debug_enabled'] === 'yes') : false;
-    }
-    
-    // Only write to the WooCommerce log file when logging is explicitly
-    // enabled in the plugin settings. WP_DEBUG alone must not create the
-    // gateway log file; it only mirrors messages to PHP's error_log for
-    // local development.
-    if ($rpsfw_debug_enabled) {
-        if (function_exists('wc_get_logger')) {
-            $logger = wc_get_logger();
-            $logger->debug($message, array('source' => 'rpsfw-paypal-standard'));
-        } else {
-            // Fallback to error_log only when WC logger isn't available
-            error_log('rpsfw PayPal: ' . $message);
-        }
-    } elseif (defined('WP_DEBUG') && WP_DEBUG) {
-        error_log('rpsfw PayPal: ' . $message);
+
+    if ( function_exists( 'wc_get_logger' ) ) {
+        wc_get_logger()->log( $level, $message, array( 'source' => 'rpsfw-paypal-standard' ) );
+    } else {
+        // Fall back to error_log only when the WC logger isn't available.
+        error_log( 'rpsfw PayPal: ' . $message );
     }
 }
 

@@ -91,9 +91,9 @@ class rpsfw_Gateway_PayPal_Standard_IPN_Handler extends rpsfw_Gateway_PayPal_Sta
         }
 
         if (function_exists('rpsfw_debug_log')) {
-            rpsfw_debug_log('Received invalid IPN response from PayPal');
+            rpsfw_debug_log('Received invalid IPN response from PayPal', 'error');
             if ( is_wp_error( $response ) ) {
-                rpsfw_debug_log('Error response: ' . $response->get_error_message() );
+                rpsfw_debug_log('Error response: ' . $response->get_error_message(), 'error' );
             }
         }
 

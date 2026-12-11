@@ -27,7 +27,7 @@ foreach ($required_files as $file) {
         require_once $file_path;
     } else {
         if (function_exists('rpsfw_debug_log')) {
-            rpsfw_debug_log('ERROR: Required PayPal file not found: ' . $file_path);
+            rpsfw_debug_log('ERROR: Required PayPal file not found: ' . $file_path, 'error');
         }
     }
 }
@@ -199,12 +199,12 @@ class rpsfw_Gateway_PayPal_Standard extends WC_Payment_Gateway {
                     }
                 } else {
                     if (function_exists('rpsfw_debug_log')) {
-                        rpsfw_debug_log('ERROR: PDT handler class does not exist after loading file');
+                        rpsfw_debug_log('ERROR: PDT handler class does not exist after loading file', 'error');
                     }
                 }
             } else {
                 if (function_exists('rpsfw_debug_log')) {
-                    rpsfw_debug_log('ERROR: PDT handler file not found: ' . $pdt_handler_file);
+                    rpsfw_debug_log('ERROR: PDT handler file not found: ' . $pdt_handler_file, 'error');
                 }
             }
         }

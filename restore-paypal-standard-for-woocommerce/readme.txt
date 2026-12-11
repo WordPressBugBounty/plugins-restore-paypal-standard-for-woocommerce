@@ -3,9 +3,9 @@ Contributors: scottpaterson,wp-plugin
 Donate link: https://wpplugin.org/donate/
 Tags: woocommerce, paypal, stripe, payment gateway, subscriptions
 Requires at least: 5.6
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 4.1.3
+Stable tag: 4.1.4
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -138,6 +138,9 @@ We're here to help! Please create a support post in the [support forum](https://
 8. PayPal Pay Later Settings Page
 
 == Changelog ==
+
+= 4.1.4 =
+* Fix - With WP_DEBUG on, the plugin no longer writes routine messages to debug.log on every page load. They are logged only when "Enable debug logging" is on in the PayPal Standard settings, in WooCommerce > Status > Logs. Errors, such as a failed PayPal IPN check, still go to debug.log
 
 = 4.1.3 =
 * Fix - Security fixes related to Stripe and PayPal payments
